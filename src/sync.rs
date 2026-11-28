@@ -41,40 +41,40 @@ const GRAPH_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Args)]
 pub struct Options {
     /// Local SQLite repository (defaults to `.dynodoc/repo.sqlite`, config, or `DYNODOC_REPO`).
-    #[arg(long, env = "DYNODOC_REPO")]
+    #[arg(long, global = true, env = "DYNODOC_REPO")]
     pub(crate) repo: Option<PathBuf>,
     /// Project UUID (auto-detected from repository/config or `DYNODOC_PROJECT`).
-    #[arg(long, env = "DYNODOC_PROJECT")]
+    #[arg(long, global = true, env = "DYNODOC_PROJECT")]
     pub(crate) project: Option<Uuid>,
     /// Independently prepared remote.json (or `DYNODOC_REMOTE` / config).
-    #[arg(long, env = "DYNODOC_REMOTE")]
+    #[arg(long, global = true, env = "DYNODOC_REMOTE")]
     pub(crate) remote: Option<PathBuf>,
     /// Account access token in a private file; never pass the token as an argument.
-    #[arg(long, conflicts_with = "key")]
+    #[arg(long, global = true, conflicts_with = "key")]
     pub(crate) token_file: Option<PathBuf>,
     /// Private file with the account refresh token.
-    #[arg(long, conflicts_with = "key")]
+    #[arg(long, global = true, conflicts_with = "key")]
     pub(crate) refresh_token_file: Option<PathBuf>,
-    /// Enrolled Ed25519 key file (or `DYNODOC_KEY` / config).
-    #[arg(long, env = "DYNODOC_KEY")]
+    /// Enrolled Ed25519 key file (or `DYNODOC_KEY` / config / `~/.config/dynodoc/keys/device.key`).
+    #[arg(long, global = true, env = "DYNODOC_KEY")]
     pub(crate) key: Option<PathBuf>,
     /// Separate durable client receipt journal (defaults to `<repo-dir>/receipts.sqlite` or `DYNODOC_JOURNAL`).
-    #[arg(long, env = "DYNODOC_JOURNAL")]
+    #[arg(long, global = true, env = "DYNODOC_JOURNAL")]
     pub(crate) journal: Option<PathBuf>,
     /// Remote branch name (defaults to config, `DYNODOC_BRANCH`, or "main").
-    #[arg(long, env = "DYNODOC_BRANCH")]
+    #[arg(long, global = true, env = "DYNODOC_BRANCH")]
     pub(crate) branch: Option<String>,
     /// Synthetic local tests only. HTTPS is required for other addresses.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub(crate) allow_loopback_http: bool,
     /// Explicit re-pin across a recorded authority break: the new authority public key.
-    #[arg(long, value_name = "PUBLIC_KEY")]
+    #[arg(long, global = true, value_name = "PUBLIC_KEY")]
     pub(crate) accept_authority_break: Option<String>,
     /// Transparency trust policy (log key, witnesses, quorum, freshness).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub(crate) transparency_policy: Option<PathBuf>,
     /// Refuse to advance the tracked pin (fetch, pull) below this level.
-    #[arg(long, value_enum, requires = "transparency_policy")]
+    #[arg(long, global = true, value_enum, requires = "transparency_policy")]
     pub(crate) require_level: Option<RequiredLevel>,
     #[command(subcommand)]
     pub(crate) action: Action,
@@ -343,6 +343,7 @@ pub async fn run_with_options(
     let cwd = std::env::current_dir().context("reading current working directory")?;
     let cfg = crate::config::Config::load_for(&cwd)?;
 
+    let resolved_key = cfg.resolve_key(options.key.clone());
     let branch = options
         .branch
         .clone()
@@ -357,7 +358,19 @@ pub async fn run_with_options(
         .remote
         .clone()
         .or_else(|| cfg.remote.clone().map(PathBuf::from))
-        .ok_or_else(|| anyhow!("--remote (or DYNODOC_REMOTE / config remote) is required"))?;
+        .ok_or_else(|| {
+            anyhow!("no remote configured (run `dynodoc login <URL>` or pass --remote)")
+        })?;
+    if !remote_path.is_file()
+        && (remote_path.to_string_lossy().starts_with("http://")
+            || remote_path.to_string_lossy().starts_with("https://"))
+    {
+        anyhow::bail!(
+            "`--remote` expects a pinned `remote.json` file; run `dynodoc login {}` or `dynodoc remote add {}` first",
+            remote_path.display(),
+            remote_path.display()
+        );
+    }
     let remote: Remote = serde_json::from_slice(&read(&remote_path, 8192)?)?;
 
     let discovered_repo = options
@@ -375,7 +388,6 @@ pub async fn run_with_options(
             ),
         },
     };
-    let resolved_key = options.key.clone().or(cfg.key.clone());
 
     let scope = Scope {
         authority: remote.authority,

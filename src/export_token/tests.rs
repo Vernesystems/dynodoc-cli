@@ -40,7 +40,7 @@ async fn account_and_device_confusion_rejected() {
     std::fs::write(&account_token_file, "account-token").unwrap();
 
     let opts_device_key = Options {
-        remote: "http://127.0.0.1:5548/".into(),
+        remote: Some("http://127.0.0.1:5548/".into()),
         token_file: Some(account_token_file),
         token_stdin: false,
         key: Some(key_file),
@@ -61,7 +61,7 @@ async fn account_and_device_confusion_rejected() {
     let device_token_file = tmp.join("device_token");
     std::fs::write(&device_token_file, fake_device_token()).unwrap();
     let opts_device_token = Options {
-        remote: "http://127.0.0.1:5548/".into(),
+        remote: Some("http://127.0.0.1:5548/".into()),
         token_file: Some(device_token_file),
         token_stdin: false,
         key: None,
@@ -80,7 +80,7 @@ async fn account_and_device_confusion_rejected() {
 
     // 3. No token provided
     let opts_no_token = Options {
-        remote: "http://127.0.0.1:5548/".into(),
+        remote: Some("http://127.0.0.1:5548/".into()),
         token_file: None,
         token_stdin: false,
         key: None,
@@ -112,7 +112,7 @@ async fn existing_output_refusal_before_network() {
     .unwrap();
 
     let opts = Options {
-        remote: "http://127.0.0.1:5548/".into(),
+        remote: Some("http://127.0.0.1:5548/".into()),
         token_file: Some(tok_file),
         token_stdin: false,
         key: None,
@@ -220,7 +220,7 @@ async fn mock_http_mint_status_resolve_and_revoke_roundtrip() {
     std::fs::write(&tok_file, &token).unwrap();
 
     run(Options {
-        remote: url.clone(),
+        remote: Some(url.clone()),
         token_file: Some(tok_file.clone()),
         token_stdin: false,
         key: None,
@@ -254,7 +254,7 @@ async fn mock_http_mint_status_resolve_and_revoke_roundtrip() {
     }
 
     run(Options {
-        remote: url.clone(),
+        remote: Some(url.clone()),
         token_file: Some(tok_file.clone()),
         token_stdin: false,
         key: None,
@@ -268,7 +268,7 @@ async fn mock_http_mint_status_resolve_and_revoke_roundtrip() {
     .unwrap();
 
     run(Options {
-        remote: url.clone(),
+        remote: Some(url.clone()),
         token_file: Some(tok_file.clone()),
         token_stdin: false,
         key: None,
@@ -285,7 +285,7 @@ async fn mock_http_mint_status_resolve_and_revoke_roundtrip() {
     .unwrap();
 
     run(Options {
-        remote: url,
+        remote: Some(url),
         token_file: Some(tok_file),
         token_stdin: false,
         key: None,

@@ -61,31 +61,37 @@ fn repo_init_and_subdirectory_discovery_without_flags() {
     let nested = root.join("nested").join("deep");
     std::fs::create_dir_all(&nested).unwrap();
 
-    // Bare `repo init` creates .dynodoc/repo.sqlite and generates a valid non-nil project UUID.
-    let init1 = json_stdout(&cli(&root, &["repo", "init"], &[]));
+    // Bare `dynodoc init` creates .dynodoc/repo.sqlite and generates a valid non-nil project UUID.
+    let init1 = json_stdout(&cli(&root, &["init"], &[]));
     let project_id = init1["project"].as_str().unwrap().to_string();
     let parsed = uuid::Uuid::parse_str(&project_id).unwrap();
     assert!(!parsed.is_nil());
     assert!(root.join(".dynodoc/repo.sqlite").is_file());
 
-    // Re-running `repo init` is idempotent and returns the same project UUID.
-    let init2 = json_stdout(&cli(&root, &["repo", "init"], &[]));
+    // Re-running `dynodoc init` is idempotent and returns the same project UUID.
+    let init2 = json_stdout(&cli(&root, &["init"], &[]));
     assert_eq!(init2["project"].as_str(), Some(project_id.as_str()));
+
+    // `dynodoc status` works without flags from a nested directory.
+    let status = json_stdout(&cli(&nested, &["status", "--json"], &[]));
+    assert_eq!(status["project"].as_str(), Some(project_id.as_str()));
 
     // Subcommands auto-discover .dynodoc/repo.sqlite and auto-read project from a nested dir.
     let storage = json_stdout(&cli(&nested, &["repo", "storage"], &[]));
     assert_eq!(storage["commits_used"], 0);
 
-    let branches = json_stdout(&cli(&nested, &["repo", "branches"], &[]));
+    let branches = json_stdout(&cli(&nested, &["branch"], &[]));
     assert_eq!(branches["branches"].as_array().unwrap().len(), 0);
 
-    let head = json_stdout(&cli(&nested, &["repo", "head"], &[]));
+    let head = json_stdout(&cli(&nested, &["branch", "main"], &[]));
     assert_eq!(head, serde_json::Value::Null);
 
-    // Explicit wrong --project still fails with a mismatch error.
+    // Explicit wrong --project still fails with a mismatch error (both before and after subcommand).
     let wrong = uuid::Uuid::new_v4().to_string();
     let refused = cli(&nested, &["repo", "--project", &wrong, "storage"], &[]);
     assert!(!refused.status.success());
+    let refused2 = cli(&nested, &["--project", &wrong, "repo", "storage"], &[]);
+    assert!(!refused2.status.success());
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -160,7 +166,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     let nested = root.join("sub");
     std::fs::create_dir_all(&nested).unwrap();
 
-    let init = json_stdout(&cli(&root, &["repo", "init"], &[]));
+    let init = json_stdout(&cli(&root, &["init"], &[]));
     let project = init["project"].as_str().unwrap().to_string();
 
     let key = root.join("author.der");
@@ -213,10 +219,10 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     )
     .unwrap();
 
-    // Commit using DYNODOC_KEY without passing a positional key argument.
+    // Commit using DYNODOC_KEY with top-level `dynodoc commit`.
     let c0 = json_stdout(&cli(
         &nested,
-        &["repo", "commit", m0.to_str().unwrap()],
+        &["commit", m0.to_str().unwrap()],
         &[("DYNODOC_KEY", key_str)],
     ));
     let c0_addr = c0["commit"].as_str().unwrap().to_string();
@@ -256,7 +262,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     .unwrap();
     let c1 = json_stdout(&cli(
         &nested,
-        &["repo", "commit", m1.to_str().unwrap()],
+        &["commit", m1.to_str().unwrap()],
         &[("DYNODOC_KEY", key_str)],
     ));
     let c1_addr = c1["commit"].as_str().unwrap().to_string();
@@ -268,8 +274,8 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
         &[],
     ));
 
-    // `repo branches` lists both branches in deterministic order.
-    let branches = json_stdout(&cli(&nested, &["repo", "branches"], &[]));
+    // `dynodoc branch` lists both branches in deterministic order.
+    let branches = json_stdout(&cli(&nested, &["branch"], &[]));
     let list = branches["branches"].as_array().unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["branch"], "feature");
@@ -277,36 +283,73 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     assert_eq!(list[1]["branch"], "main");
     assert_eq!(list[1]["commit"], c0_addr);
 
-    // `repo head` (no arg) defaults to `main`, and `repo show main` / `repo log` accept branch refs.
-    let main_head = json_stdout(&cli(&nested, &["repo", "head"], &[]));
+    // `dynodoc branch main`, `dynodoc show main`, `dynodoc log`, and `dynodoc diff` work at top level.
+    let main_head = json_stdout(&cli(&nested, &["branch", "main"], &[]));
     assert_eq!(main_head["commit"], c0_addr);
 
-    let shown = json_stdout(&cli(&nested, &["repo", "show", "main"], &[]));
+    let shown = json_stdout(&cli(&nested, &["show", "main"], &[]));
     assert_eq!(shown["commit"]["message"], "Initial commit");
 
-    let default_log = json_stdout(&cli(&nested, &["repo", "log", "--json"], &[]));
+    let default_log = json_stdout(&cli(&nested, &["log", "--json"], &[]));
     assert_eq!(default_log["head"], c0_addr);
 
-    let feature_log = json_stdout(&cli(&nested, &["repo", "log", "feature", "--json"], &[]));
+    let feature_log = json_stdout(&cli(&nested, &["log", "feature", "--json"], &[]));
     assert_eq!(feature_log["head"], c1_addr);
     assert_eq!(feature_log["entries"].as_array().unwrap().len(), 2);
 
-    // `repo merge` accepts branch names, DYNODOC_KEY, and omitted `--authored-at-ms`.
+    let diff = json_stdout(&cli(
+        &nested,
+        &["diff", "main", "feature", "--path", "Notes.docx", "--json"],
+        &[],
+    ));
+    assert!(diff.is_object());
+
+    // `dynodoc merge` accepts branch names, DYNODOC_KEY, and `-m`.
     let merged = json_stdout(&cli(
         &nested,
         &[
-            "repo",
             "merge",
             "main",
             "feature",
             "--same-file-merge",
             "clean",
-            "--message",
+            "-m",
             "Merge feature into main",
         ],
         &[("DYNODOC_KEY", key_str)],
     ));
     assert!(merged["commit"].as_str().unwrap().len() == 64);
+
+    // `dynodoc config set/show/unset` and `dynodoc remote add/show/remove`
+    json_stdout(&cli(
+        &nested,
+        &["config", "set", "branch", "feature", "--json"],
+        &[],
+    ));
+    let cfg_shown = json_stdout(&cli(&nested, &["config", "show", "--json"], &[]));
+    assert_eq!(cfg_shown["branch"], "feature");
+    json_stdout(&cli(&nested, &["config", "unset", "branch", "--json"], &[]));
+
+    let auth_id = uuid::Uuid::new_v4().to_string();
+    let auth_pk = "a".repeat(64);
+    json_stdout(&cli(
+        &nested,
+        &[
+            "remote",
+            "add",
+            "http://127.0.0.1:4555/",
+            "--allow-loopback-http",
+            "--authority",
+            &auth_id,
+            "--public-key",
+            &auth_pk,
+            "--json",
+        ],
+        &[],
+    ));
+    let rem_shown = json_stdout(&cli(&nested, &["remote", "show", "--json"], &[]));
+    assert_eq!(rem_shown["authority"], auth_id);
+    json_stdout(&cli(&nested, &["remote", "remove", "--json"], &[]));
 
     let _ = std::fs::remove_dir_all(&root);
 }

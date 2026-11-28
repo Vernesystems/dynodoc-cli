@@ -354,6 +354,7 @@ fn an_encrypted_key_signs_a_commit_in_the_local_repository_flow() {
             PROJECT,
             "commit",
             s(&manifest),
+            "--key",
             s(&key),
         ],
         &[],
@@ -364,7 +365,7 @@ fn an_encrypted_key_signs_a_commit_in_the_local_repository_flow() {
     let usage: serde_json::Value = serde_json::from_slice(&usage.stdout).unwrap();
     assert_eq!(usage["commits_used"], 0);
 
-    let output = repo(&["commit", s(&manifest), s(&key)], &[]);
+    let output = repo(&["commit", s(&manifest), "--key", s(&key)], &[]);
     assert!(output.status.success(), "{}", all_output(&output));
     assert!(!all_output(&output).contains(PASSPHRASE));
     let committed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

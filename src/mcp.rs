@@ -47,22 +47,22 @@ const MIN_RENEW_GAP: Duration = Duration::from_secs(3);
 #[derive(Args)]
 pub struct Options {
     /// Independently prepared JSON with version, url, authority and public_key (or `DYNODOC_REMOTE`).
-    #[arg(long, env = "DYNODOC_REMOTE")]
+    #[arg(long, global = true, env = "DYNODOC_REMOTE")]
     remote: Option<PathBuf>,
     /// Project UUID to connect to (or `DYNODOC_PROJECT`).
-    #[arg(long, env = "DYNODOC_PROJECT")]
+    #[arg(long, global = true, env = "DYNODOC_PROJECT")]
     project: Option<Uuid>,
     /// Enrolled Ed25519 agent key file (or `DYNODOC_KEY`).
-    #[arg(long, env = "DYNODOC_KEY")]
+    #[arg(long, global = true, env = "DYNODOC_KEY")]
     key: Option<PathBuf>,
     /// Synthetic local tests only. HTTPS is required for other addresses.
-    #[arg(long)]
+    #[arg(long, global = true)]
     allow_loopback_http: bool,
     /// Also offer the tools propose, submit, and remember (or set DYNODOC_WRITE=on|yes|true|1).
-    #[arg(long)]
+    #[arg(long, global = true)]
     write: bool,
     /// With --write: the desktop app's confirmation file (`mcp-confirm.json`).
-    #[arg(long, env = "DYNODOC_CONFIRM_FILE")]
+    #[arg(long, global = true, env = "DYNODOC_CONFIRM_FILE")]
     confirm_file: Option<PathBuf>,
     #[command(subcommand)]
     action: Option<McpAction>,

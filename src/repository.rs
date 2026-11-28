@@ -76,14 +76,6 @@ pub enum ArchiveAction {
         #[arg(long)]
         expect_head: String,
     },
-    /// Verify an offline history archive without modifying the repository.
-    Verify {
-        /// Archive file to verify.
-        file: PathBuf,
-        /// Expected head commit address.
-        #[arg(long)]
-        expect_head: String,
-    },
     /// Read-only preflight analysis for commit recovery directly against an archive.
     RecoveryPreflight {
         /// Archive file to inspect.
@@ -309,39 +301,15 @@ pub enum Action {
         /// Authority epoch for the attestation key (>= 1).
         #[arg(long, default_value_t = 1)]
         epoch: u32,
-        /// Ed25519 PKCS#8 key file to sign with (or the variable DYNODOC_KEY).
+        /// Ed25519 PKCS#8 key file to sign with (defaults to `DYNODOC_KEY`, config, or `~/.config/dynodoc/keys/device.key`).
         #[arg(long, env = "DYNODOC_KEY")]
-        key: PathBuf,
+        key: Option<PathBuf>,
         /// Optional companion output path (defaults to `<state>.dynoattest`).
         #[arg(long)]
         out: Option<PathBuf>,
         /// Declared issuance time in ms (defaults to current UTC time).
         #[arg(long)]
         issued_at_ms: Option<i64>,
-    },
-    /// Verify a state export provenance attestation companion (.dynoattest).
-    VerifyStateAttestation {
-        /// Exported normalized state JSON file (.json) to verify.
-        #[arg(long)]
-        state: PathBuf,
-        /// Companion attestation file (defaults to `<state>.dynoattest`).
-        #[arg(long)]
-        attestation: Option<std::path::PathBuf>,
-        /// Expected commit address (optional).
-        #[arg(long)]
-        commit: Option<String>,
-        /// Trusted public key (hex-encoded Ed25519; repeatable).
-        #[arg(long)]
-        trusted_key: Vec<String>,
-        /// Minimum allowed authority epoch.
-        #[arg(long)]
-        min_epoch: Option<u32>,
-        /// Maximum allowed authority epoch.
-        #[arg(long)]
-        max_epoch: Option<u32>,
-        /// Check only that the embedded key signed these bytes, trusting nobody.
-        #[arg(long)]
-        signature_only: bool,
     },
     /// Compare two historical file revisions across commits or offline archives without extracting files to disk.
     HistoricalDiff {
@@ -384,12 +352,10 @@ pub enum Action {
     /// Low-level object and state plumbing operations.
     #[command(subcommand)]
     Plumbing(PlumbingAction),
-    /// Sign and store a Commit JSON manifest with an existing Ed25519 PKCS#8 key.
+    /// Sign and store a Commit JSON manifest with an existing Ed25519 key.
     Commit {
         manifest: PathBuf,
-        /// Ed25519 PKCS#8 key file (optional when --key or DYNODOC_KEY is set).
-        key: Option<PathBuf>,
-        /// Ed25519 PKCS#8 key file (or the variable DYNODOC_KEY).
+        /// Ed25519 key file (defaults to `DYNODOC_KEY`, config, or `~/.config/dynodoc/keys/device.key`).
         #[arg(long = "key", env = "DYNODOC_KEY")]
         key_flag: Option<PathBuf>,
         /// Atomically advance `--branch` (default `main`) to the new commit when its parent matches.
@@ -461,8 +427,8 @@ pub enum Action {
         #[arg(long)]
         resolutions: Option<PathBuf>,
         #[arg(long, env = "DYNODOC_KEY")]
-        key: PathBuf,
-        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(short = 'm', long)]
         message: String,
         /// Authored timestamp in UTC milliseconds (defaults to now).
         #[arg(long)]
@@ -502,8 +468,8 @@ pub enum Action {
         #[arg(long)]
         onto: String,
         #[arg(long, env = "DYNODOC_KEY")]
-        key: PathBuf,
-        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(short = 'm', long)]
         message: String,
         /// Authored timestamp in UTC milliseconds (defaults to now).
         #[arg(long)]
@@ -526,8 +492,8 @@ pub enum Action {
         #[arg(long)]
         onto: String,
         #[arg(long, env = "DYNODOC_KEY")]
-        key: PathBuf,
-        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(short = 'm', long)]
         message: String,
         /// Authored timestamp in UTC milliseconds (defaults to now).
         #[arg(long)]
@@ -543,8 +509,8 @@ pub enum Action {
         #[arg(long)]
         onto: String,
         #[arg(long, env = "DYNODOC_KEY")]
-        key: PathBuf,
-        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(short = 'm', long)]
         message: String,
         /// Authored timestamp in UTC milliseconds (defaults to now).
         #[arg(long)]
@@ -584,8 +550,8 @@ pub enum Action {
         #[arg(long)]
         resolutions: Option<PathBuf>,
         #[arg(long, env = "DYNODOC_KEY")]
-        key: PathBuf,
-        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(short = 'm', long)]
         message: String,
         /// Authored timestamp in UTC milliseconds (defaults to now).
         #[arg(long)]
@@ -1066,9 +1032,8 @@ pub(crate) async fn resolve_commit_ref(
 fn allows_omitted_repo_file(action: &Action) -> bool {
     matches!(
         action,
-        Action::Archive(
-            ArchiveAction::Verify { .. } | ArchiveAction::RecoveryPreflight { onto: Some(_), .. }
-        ) | Action::Horizon(HorizonAction::Sign { .. } | HorizonAction::VerifyArchive { .. })
+        Action::Archive(ArchiveAction::RecoveryPreflight { onto: Some(_), .. })
+            | Action::Horizon(HorizonAction::Sign { .. } | HorizonAction::VerifyArchive { .. })
             | Action::HistoricalDiff {
                 archive: Some(_),
                 ..
@@ -1104,7 +1069,6 @@ fn is_read_only_action(action: &Action) -> bool {
             | Action::Archive(ArchiveAction::Export { .. })
             | Action::ExportFile { .. }
             | Action::AttestState { .. }
-            | Action::VerifyStateAttestation { .. }
     )
 }
 
@@ -1122,6 +1086,110 @@ fn requires_existing_repo_file(action: &Action) -> bool {
                 | Action::Join { .. }
                 | Action::Recover { .. }
         )
+}
+
+/// Resolve a signing key from explicit flag/env, `.dynodoc/config.toml`, or `~/.config/dynodoc/keys/device.key`.
+fn resolve_repo_key(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    cfg.resolve_key(explicit).ok_or_else(|| {
+        anyhow::anyhow!(
+            "signing key is required (pass --key, set DYNODOC_KEY, or run `dynodoc device keygen`)"
+        )
+    })
+}
+
+/// Summary of the current local repository, branch head, pinned remote, and device key.
+pub async fn run_status(
+    repo_opt: Option<PathBuf>,
+    project_opt: Option<uuid::Uuid>,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    let branch = std::env::var("DYNODOC_BRANCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or(cfg.branch.clone())
+        .unwrap_or_else(|| "main".to_owned());
+
+    let discovered = match repo_opt.or(cfg.repo.clone()) {
+        Some(path) => Some(path),
+        None => discover_repo()?,
+    };
+    let mut project = project_opt.or(cfg.project);
+    let mut head: Option<serde_json::Value> = None;
+    let mut branch_count: usize = 0;
+
+    if let Some(ref path) = discovered {
+        if path.is_file() {
+            let pid = match project {
+                Some(p) => p,
+                None => inspect_project(path).await?,
+            };
+            project = Some(pid);
+            let repo = LocalRepository::open(path, pid).await?;
+            let branches = repo.branches().await?;
+            branch_count = branches.len();
+            if let Some(h) = repo.head(&branch).await? {
+                head = Some(serde_json::to_value(h)?);
+            }
+            repo.close().await;
+        }
+    }
+
+    let key = cfg.resolve_key(None);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "repo": discovered,
+                "project": project,
+                "branch": branch,
+                "head": head,
+                "branches": branch_count,
+                "remote": cfg.remote,
+                "key": key,
+            }))?
+        );
+    } else {
+        println!(
+            "repo:     {}",
+            discovered.as_deref().filter(|p| p.is_file()).map_or_else(
+                || "(not initialized — run `dynodoc init`)".into(),
+                |p| p.display().to_string()
+            )
+        );
+        if let Some(pid) = project {
+            println!("project:  {pid}");
+        }
+        println!(
+            "branch:   {branch}{}",
+            head.as_ref()
+                .and_then(|h| h["commit"].as_str())
+                .map_or_else(
+                    || " (no commits)".into(),
+                    |c| format!(" @ {}", &c[..c.len().min(12)])
+                )
+        );
+        if branch_count > 0 {
+            println!("branches: {branch_count}");
+        }
+        println!(
+            "remote:   {}",
+            cfg.remote
+                .as_deref()
+                .unwrap_or("(not connected — run `dynodoc login <URL>`)")
+        );
+        println!(
+            "key:      {}",
+            key.as_deref().map_or_else(
+                || "(none — run `dynodoc device keygen`)".into(),
+                |p| p.display().to_string()
+            )
+        );
+    }
+    Ok(())
 }
 
 /// Resolve repo path and project UUID for `dynodoc repo`, supporting config, `.dynodoc/repo.sqlite`
@@ -1243,38 +1311,6 @@ pub async fn run_with_json(
                 serde_json::json!({"record":envelope.horizon.address()?,"sequence":envelope.horizon.sequence,"archive":found,"signatures_checked":required.is_some()}),
                 None,
             )
-        }
-        Action::Archive(ArchiveAction::Verify { file, expect_head }) => {
-            let expect_head_addr = address(expect_head)?;
-            anyhow::ensure!(
-                file.is_file(),
-                "archive file not found at {}",
-                file.display()
-            );
-
-            let file_handle = std::fs::File::open(&file)
-                .with_context(|| format!("failed to open archive at {}", file.display()))?;
-
-            let summary = engine_core::repository::archive::verify_archive(
-                file_handle,
-                engine_core::repository::archive::ArchiveLimits::default(),
-                Some(&expect_head_addr),
-                Some(DocumentId(project)),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("archive verification failed: {e}"))?;
-
-            let out = serde_json::json!({
-                "file": file.display().to_string(),
-                "head": summary.head,
-                "project": summary.project.0,
-                "objects": summary.objects,
-                "commits": summary.commits,
-                "bytes_before_footer": summary.bytes_before_footer,
-                "total_bytes": summary.total_bytes,
-                "sha256": summary.sha256,
-            });
-            (out, None)
         }
         Action::Archive(ArchiveAction::Import { file, expect_head }) => {
             let expect_head_addr = address(expect_head)?;
@@ -1574,9 +1610,7 @@ pub async fn run_with_json(
             };
             let out = match other_action {
                 Action::Archive(
-                    ArchiveAction::Verify { .. }
-                    | ArchiveAction::Import { .. }
-                    | ArchiveAction::RecoveryPreflight { .. },
+                    ArchiveAction::Import { .. } | ArchiveAction::RecoveryPreflight { .. },
                 )
                 | Action::Horizon(
                     HorizonAction::Sign { .. } | HorizonAction::VerifyArchive { .. },
@@ -1902,7 +1936,8 @@ pub async fn run_with_json(
                     issued_at_ms,
                 } => {
                     let commit_addr = address(commit)?;
-                    let key = crate::signing::load(&key)?;
+                    let key_path = resolve_repo_key(key)?;
+                    let key = crate::signing::load(&key_path)?;
                     let bytes = std::fs::read(&state)
                         .with_context(|| format!("reading state file at {}", state.display()))?;
                     let issued_at =
@@ -1928,47 +1963,6 @@ pub async fn run_with_json(
                         "authority_epoch": epoch,
                         "signer_key": attestation.signer_key,
                         "state_digest": attestation.state_digest,
-                    })
-                }
-                Action::VerifyStateAttestation {
-                    state,
-                    attestation,
-                    commit,
-                    trusted_key,
-                    min_epoch,
-                    max_epoch,
-                    signature_only,
-                } => {
-                    let mut policy =
-                        engine_core::repository::state_export::AttestationVerificationPolicy::new()
-                            .with_project(project)
-                            .with_trusted_keys(trusted_key);
-                    if signature_only {
-                        policy = policy.with_signature_only();
-                    }
-                    if let Some(c) = commit {
-                        policy = policy.with_commit(address(c)?);
-                    }
-                    if let Some(min) = min_epoch {
-                        policy = policy.with_min_epoch(min);
-                    }
-                    if let Some(max) = max_epoch {
-                        policy = policy.with_max_epoch(max);
-                    }
-                    let (verified, trust) = engine_core::repository::state_export::verify_state_export_attestation_file(
-                        &state,
-                        attestation.as_ref(),
-                        &policy,
-                    )?;
-                    serde_json::json!({
-                        "verified": true,
-                        "trust": trust,
-                        "state": state.display().to_string(),
-                        "project": verified.project,
-                        "commit": verified.commit.as_str(),
-                        "authority_epoch": verified.authority_epoch,
-                        "signer_key": verified.signer_key,
-                        "state_digest": verified.state_digest,
                     })
                 }
                 Action::Plumbing(PlumbingAction::ImportObjects { input }) => {
@@ -2059,16 +2053,11 @@ pub async fn run_with_json(
                 }
                 Action::Commit {
                     manifest,
-                    key,
                     key_flag,
                     update_branch,
                     branch,
                 } => {
-                    let key_path = key.or(key_flag).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "signing key is required (pass positional KEY, --key, or DYNODOC_KEY)"
-                        )
-                    })?;
+                    let key_path = resolve_repo_key(key_flag)?;
                     let commit: Commit =
                         read_json(&manifest, engine_core::repository::MAX_COMMIT_BYTES)?;
                     let expected_parent = commit.parents.first().cloned();
@@ -2258,7 +2247,7 @@ pub async fn run_with_json(
                     };
                     let left_addr = resolve_commit_ref(&repo, &left).await?;
                     let right_addr = resolve_commit_ref(&repo, &right).await?;
-                    let key = crate::signing::load_signer(&key)?;
+                    let key = crate::signing::load_signer(&resolve_repo_key(key)?)?;
                     let mut out = project_merge_value(
                         &repo,
                         (left_addr.clone(), right_addr),
@@ -2303,7 +2292,7 @@ pub async fn run_with_json(
                     let left_addr = resolve_commit_ref(&repo, &left).await?;
                     let right_addr = resolve_commit_ref(&repo, &right).await?;
                     // Load the key before anything is stored.
-                    let key = crate::signing::load_signer(&key)?;
+                    let key = crate::signing::load_signer(&resolve_repo_key(key)?)?;
                     let args = MergeArgs {
                         left: left_addr.clone(),
                         right: right_addr,
@@ -2365,7 +2354,7 @@ pub async fn run_with_json(
                         },
                     };
                     let onto_addr = resolve_commit_ref(&repo, &onto).await?;
-                    let key = crate::signing::load_signer(&key)?;
+                    let key = crate::signing::load_signer(&resolve_repo_key(key)?)?;
                     relocate_value(
                         &repo,
                         &onto_addr,
@@ -2411,7 +2400,7 @@ pub async fn run_with_json(
                             position,
                         },
                     };
-                    let key = crate::signing::load_signer(&key)?;
+                    let key = crate::signing::load_signer(&resolve_repo_key(key)?)?;
                     relocate_value(
                         &repo,
                         &onto,
@@ -2466,7 +2455,7 @@ pub async fn run_with_json(
                             position,
                         },
                     };
-                    let key = crate::signing::load_signer(&key)?;
+                    let key = crate::signing::load_signer(&resolve_repo_key(key)?)?;
                     relocate_value(&repo, &onto, spec, None, (authored_at_ms, message), &*key)
                         .await?
                 }
@@ -2548,7 +2537,10 @@ pub async fn run_with_json(
                         None => BTreeMap::new(),
                     };
                     let commit = plan.resolve(&resolutions, authored_at_ms, message)?;
-                    let signed = SignedCommit::sign(commit, &*crate::signing::load_signer(&key)?)?;
+                    let signed = SignedCommit::sign(
+                        commit,
+                        &*crate::signing::load_signer(&resolve_repo_key(key)?)?,
+                    )?;
                     serde_json::json!({"commit":repo.import_commit(&signed).await?,"recovery":signed.commit.recovery,"parents":signed.commit.parents})
                 }
             };
@@ -4749,19 +4741,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 1. Verify via repository action
-        run(
-            f.path.clone(),
-            f.project,
-            Action::Archive(ArchiveAction::Verify {
-                file: archive_path.clone(),
-                expect_head: c4.as_str().to_string(),
-            }),
-        )
-        .await
-        .unwrap();
-
-        // 2. Verify via top-level archive_verify without repository
+        // Verify via top-level archive_verify without repository
         super::super::archive_verify(archive_path.clone(), f.project, c4.as_str().to_string())
             .await
             .unwrap();
@@ -7736,19 +7716,16 @@ mod tests {
         assert_eq!(attest_obj.commit, c1);
         assert_eq!(attest_obj.signer_key, signer_pubkey);
 
-        // 3. Action::VerifyStateAttestation succeeds
-        run(
-            f.path.clone(),
+        // 3. Standalone attestation_verify succeeds
+        super::super::attestation_verify(
+            export_out.clone(),
+            None,
             f.project,
-            Action::VerifyStateAttestation {
-                state: export_out.clone(),
-                attestation: None, // automatically resolves companion
-                commit: Some(c1.as_str().to_string()),
-                trusted_key: vec![signer_pubkey.clone()],
-                min_epoch: Some(1),
-                max_epoch: Some(5),
-                signature_only: false,
-            },
+            Some(c1.as_str().to_string()),
+            vec![signer_pubkey.clone()],
+            Some(1),
+            Some(5),
+            false,
         )
         .await
         .unwrap();
@@ -7777,18 +7754,15 @@ mod tests {
         raw_bytes.push(b' '); // append trailing byte
         std::fs::write(&tampered_out, raw_bytes).unwrap();
 
-        let err_tamper = run(
-            f.path.clone(),
+        let err_tamper = super::super::attestation_verify(
+            tampered_out.clone(),
+            Some(companion_attest.clone()),
             f.project,
-            Action::VerifyStateAttestation {
-                state: tampered_out.clone(),
-                attestation: Some(companion_attest.clone()),
-                commit: Some(c1.as_str().to_string()),
-                trusted_key: vec![signer_pubkey.clone()],
-                min_epoch: None,
-                max_epoch: None,
-                signature_only: false,
-            },
+            Some(c1.as_str().to_string()),
+            vec![signer_pubkey.clone()],
+            None,
+            None,
+            false,
         )
         .await
         .unwrap_err();
@@ -7798,20 +7772,15 @@ mod tests {
         );
 
         // 6. Untrusted signer key rejection
-        let err_untrusted = run(
-            f.path.clone(),
+        let err_untrusted = super::super::attestation_verify(
+            export_out.clone(),
+            None,
             f.project,
-            Action::VerifyStateAttestation {
-                state: export_out.clone(),
-                attestation: None,
-                commit: Some(c1.as_str().to_string()),
-                trusted_key: vec![
-                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
-                ],
-                min_epoch: None,
-                max_epoch: None,
-                signature_only: false,
-            },
+            Some(c1.as_str().to_string()),
+            vec!["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()],
+            None,
+            None,
+            false,
         )
         .await
         .unwrap_err();
@@ -7820,48 +7789,58 @@ mod tests {
             .contains("not in the trusted keys"));
 
         // 7. Epoch policy violation rejection
-        let err_epoch = run(
-            f.path.clone(),
+        let err_epoch = super::super::attestation_verify(
+            export_out.clone(),
+            None,
             f.project,
-            Action::VerifyStateAttestation {
-                state: export_out.clone(),
-                attestation: None,
-                commit: Some(c1.as_str().to_string()),
-                trusted_key: vec![signer_pubkey.clone()],
-                min_epoch: Some(3), // epoch is 2
-                max_epoch: None,
-                signature_only: false,
-            },
+            Some(c1.as_str().to_string()),
+            vec![signer_pubkey.clone()],
+            Some(3),
+            None,
+            false,
         )
         .await
         .unwrap_err();
         assert!(err_epoch.to_string().contains("is expired"));
 
         // 7b. No trust anchor is refused; the weaker check has to be asked for.
-        let attest_only =
-            |trusted_key: Vec<String>, signature_only: bool| Action::VerifyStateAttestation {
-                state: export_out.clone(),
-                attestation: None,
-                commit: Some(c1.as_str().to_string()),
-                trusted_key,
-                min_epoch: None,
-                max_epoch: None,
-                signature_only,
-            };
-        let no_anchor = run(f.path.clone(), f.project, attest_only(vec![], false))
-            .await
-            .unwrap_err();
+        let no_anchor = super::super::attestation_verify(
+            export_out.clone(),
+            None,
+            f.project,
+            Some(c1.as_str().to_string()),
+            vec![],
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(
             no_anchor.to_string().contains("no trust anchor"),
             "{no_anchor}"
         );
-        run(f.path.clone(), f.project, attest_only(vec![], true))
-            .await
-            .unwrap();
-        let contradictory = run(
-            f.path.clone(),
+        super::super::attestation_verify(
+            export_out.clone(),
+            None,
             f.project,
-            attest_only(vec![signer_pubkey.clone()], true),
+            Some(c1.as_str().to_string()),
+            vec![],
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let contradictory = super::super::attestation_verify(
+            export_out.clone(),
+            None,
+            f.project,
+            Some(c1.as_str().to_string()),
+            vec![signer_pubkey.clone()],
+            None,
+            None,
+            true,
         )
         .await
         .unwrap_err();
@@ -7925,7 +7904,7 @@ mod tests {
                 state: separate_out.clone(),
                 commit: c1.as_str().to_string(),
                 epoch: 3,
-                key: key_path.clone(),
+                key: Some(key_path.clone()),
                 out: Some(separate_attest.clone()),
                 issued_at_ms: Some(1700000000000),
             },

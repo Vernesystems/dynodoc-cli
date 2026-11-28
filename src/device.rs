@@ -35,8 +35,11 @@ pub enum Action {
         #[arg(long)]
         i_understand: bool,
     },
-    /// Display the public key to enroll through your authenticated profile.
-    PublicKey { key: PathBuf },
+    /// Display the public key (defaults to configured key or `~/.config/dynodoc/keys/device.key`).
+    PublicKey {
+        #[arg(env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
+    },
     /// Prove possession for the installation/account shown in your profile.
     Prove {
         challenge: PathBuf,
@@ -44,8 +47,8 @@ pub enum Action {
         authority: Uuid,
         #[arg(long)]
         identity: Uuid,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(long, env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -54,7 +57,8 @@ pub enum Action {
     /// Replaces the file atomically with owner-only protection, or writes a new file with --out.
     /// Both the signing and encryption public keys stay unchanged, so an enrolled key stays enrolled.
     Protect {
-        key: PathBuf,
+        #[arg(env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
         /// Write the protected/upgraded copy here and leave KEY untouched.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -65,7 +69,8 @@ pub enum Action {
     /// Replace one key of a dynodoc-key-v2 file and keep the other, under the same
     /// passphrase. Written to a new file: keep KEY until the new key is enrolled.
     Rotate {
-        key: PathBuf,
+        #[arg(env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
         #[arg(long, value_enum)]
         which: Which,
         #[arg(long)]
@@ -74,7 +79,8 @@ pub enum Action {
     /// Write the unencrypted key back to disk (the opposite of protect). The
     /// private key will again be readable by anyone who can read the file.
     Unprotect {
-        key: PathBuf,
+        #[arg(env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
         /// Write the plain key here and leave KEY untouched.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -428,6 +434,25 @@ fn unprotect(
     Ok(public)
 }
 
+pub(crate) fn keygen_file(
+    out: &Path,
+    encrypt: bool,
+    provider: Option<Provider>,
+    sources: &Sources,
+) -> anyhow::Result<String> {
+    keygen(out, encrypt, provider, sources)
+}
+
+fn resolve_key_arg(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    cfg.resolve_key(explicit).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no device key found (pass a key path, set DYNODOC_KEY, or run `dynodoc device keygen`)"
+        )
+    })
+}
+
 pub fn run(action: Action) -> anyhow::Result<()> {
     use anyhow::Context as _;
     use std::io::IsTerminal as _;
@@ -472,6 +497,7 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             println!("{public}");
         }
         Action::PublicKey { key } => {
+            let key = resolve_key_arg(key)?;
             let key = crate::signing::load_signer(&key)?;
             println!("{}", hex(&key.public_key_bytes()));
         }
@@ -482,6 +508,7 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             key,
             out,
         } => {
+            let key = resolve_key_arg(key)?;
             let mut bytes = Vec::new();
             std::fs::File::open(&challenge)
                 .with_context(|| format!("cannot open {}", challenge.display()))?
@@ -511,6 +538,7 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             out,
             keystore: os_keystore,
         } => {
+            let key = resolve_key_arg(key)?;
             let provider = if os_keystore {
                 Some(Provider::native()?)
             } else {
@@ -523,6 +551,7 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             println!("{public}");
         }
         Action::Rotate { key, which, out } => {
+            let key = resolve_key_arg(key)?;
             let (signing, encryption) = rotate(&key, which, &out, &Sources::current())?;
             eprintln!(
                 "{} written with a new {} key; the other key is unchanged. Enroll the new key, then add it to each encrypted project before deleting {} (signing, then encryption):",
@@ -537,6 +566,7 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             out,
             i_understand,
         } => {
+            let key = resolve_key_arg(key)?;
             let public = unprotect(&key, out.as_deref(), i_understand, &Sources::current())?;
             eprintln!("The key file is now unencrypted. Its public key is unchanged:");
             println!("{public}");
