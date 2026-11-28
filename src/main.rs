@@ -1,16 +1,17 @@
 //! Dynodoc user-facing CLI and MCP server.
 //!
-//! - `repo` / `repository` — durable local SQLite project history, branches, merges.
+//! - `repo` — durable local SQLite project history, branches, merges, archives, GC, horizons.
 //! - `sync` — selected-history transfer with a Dynodoc server (`plan`, `push`, `fetch`, `pull`, `release`).
-//! - `mcp` — read-only (by default) MCP server over stdio for AI agents.
+//! - `mcp` — MCP server over stdio for AI agents (`setup`, `doctor`).
 //! - `device`, `e2ee`, `escrow`, `receipt`, `export-token` — key management, E2EE, receipts, export tokens.
-//! - `transparency`, `archive-verify`, `state-export-verify`, `state-export-attest`, `historical-diff` — offline verification.
+//! - `verify`, `transparency` — offline archive, state-export, and transparency verification.
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use engine_shared::DocumentId;
 use uuid::Uuid;
 
+mod config;
 mod device;
 mod e2ee;
 mod escrow;
@@ -31,9 +32,25 @@ mod transparency;
 #[command(
     name = "dynodoc",
     version,
-    about = "Dynodoc document version control CLI"
+    about = "Dynodoc document version control CLI",
+    after_help = "\
+Quickstart:
+  dynodoc device keygen --out ~/.config/dynodoc/device.key
+  dynodoc repo init
+  dynodoc repo log
+  dynodoc sync plan --remote https://api.dynodoc.example --key ~/.config/dynodoc/device.key
+  dynodoc mcp setup"
 )]
 struct Cli {
+    /// Emit machine-readable JSON output where supported.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Show diagnostic log messages on stderr (equivalent to RUST_LOG=info).
+    #[arg(long, short = 'v', global = true, conflicts_with = "quiet")]
+    verbose: bool,
+    /// Suppress non-essential stderr notices.
+    #[arg(long, short = 'q', global = true, conflicts_with = "verbose")]
+    quiet: bool,
     /// Accept a signing-key or token file whose access cannot be restricted to the
     /// current user (Windows: the access list could not be applied; Unix: a key
     /// file readable by group or others). Off by default.
@@ -56,8 +73,7 @@ enum Command {
     /// Private export-carrier actions (mint, status, resolve, revoke).
     #[command(alias = "export-tokens", alias = "export")]
     ExportToken(export_token::Options),
-    /// Read-only MCP server for AI agents over standard input and output (Claude Code,
-    /// Claude Desktop). Launched by the client, not run by hand.
+    /// MCP server over standard input and output (Claude Code, Claude Desktop), plus setup/doctor.
     Mcp(mcp::Options),
     /// Enroll a local signing key in an authenticated Dynodoc account.
     Device {
@@ -72,23 +88,24 @@ enum Command {
     Escrow(escrow::Options),
     /// Signed ref receipts and a separate durable client trust journal (offline).
     Receipt {
-        journal: std::path::PathBuf,
+        /// Client trust journal SQLite path (defaults to `<repo-dir>/receipts.sqlite` or `DYNODOC_JOURNAL`).
+        #[arg(long, env = "DYNODOC_JOURNAL")]
+        journal: Option<std::path::PathBuf>,
+        /// Authority UUID anchoring the ref receipts.
+        #[arg(long)]
         authority: Uuid,
-        project: Uuid,
-        branch: String,
+        /// Project UUID (defaults to discovered project, config, or `DYNODOC_PROJECT`).
+        #[arg(long, env = "DYNODOC_PROJECT")]
+        project: Option<Uuid>,
+        /// Branch name (defaults to config, `DYNODOC_BRANCH`, or "main").
+        #[arg(long, env = "DYNODOC_BRANCH")]
+        branch: Option<String>,
         #[command(subcommand)]
         action: receipt::Action,
     },
-    /// Durable local project history (no network or installed-editor session required).
-    Repository {
-        path: std::path::PathBuf,
-        project: Uuid,
-        #[command(subcommand)]
-        action: repository::Action,
-    },
-    /// Shorthand for `repository` using flags, `.dynodoc/repo.sqlite` discovery, or `DYNODOC_REPO` / `DYNODOC_PROJECT`.
+    /// Durable local project history (auto-discovers `.dynodoc/repo.sqlite` or uses `DYNODOC_REPO`).
     Repo {
-        /// Local SQLite repository path (defaults to discovering .dynodoc/repo.sqlite, or DYNODOC_REPO).
+        /// Local SQLite repository path (defaults to discovering .dynodoc/repo.sqlite, config, or DYNODOC_REPO).
         #[arg(long, env = "DYNODOC_REPO")]
         repo: Option<std::path::PathBuf>,
         /// Project UUID (auto-detected from the repository or generated on `init`; or DYNODOC_PROJECT).
@@ -102,31 +119,32 @@ enum Command {
         #[command(subcommand)]
         action: transparency::Action,
     },
+    /// Offline verification of exported archives, state envelopes, and transparency bundles.
+    Verify {
+        #[command(subcommand)]
+        action: VerifyAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum VerifyAction {
     /// Offline history archive verification (no repository required).
-    ///
-    /// An independently obtained expected head anchors integrity. A self-signed
-    /// archive alone does not establish account authority, timestamps, server
-    /// freshness or native-format fidelity.
-    ArchiveVerify {
+    Archive {
         /// History archive file (.dynoarc) to verify.
         file: std::path::PathBuf,
         /// Expected project id (UUID).
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         /// Expected head commit address.
         #[arg(long)]
         expect_head: String,
     },
     /// Offline normalized state export verification (no repository required).
-    ///
-    /// An independently obtained expected commit address and path anchor integrity.
-    /// A self-contained state export envelope alone does not establish account authority,
-    /// timestamps, server freshness or native-format fidelity.
-    StateExportVerify {
+    StateExport {
         /// Normalized state export JSON file (.json) to verify.
         file: std::path::PathBuf,
         /// Expected project id (UUID).
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         /// Expected commit address (lowercase hex SHA-256).
         #[arg(long)]
@@ -151,59 +169,10 @@ enum Command {
         #[arg(long)]
         signature_only: bool,
     },
-    /// Sign an exported state file and emit a companion `.dynoattest` provenance attestation.
-    StateExportAttest {
-        /// Normalized state export JSON file (.json) to attest.
-        file: std::path::PathBuf,
-        /// Project UUID.
-        #[arg(long)]
-        project: Uuid,
-        /// Commit address containing this state.
-        #[arg(long)]
-        commit: String,
-        /// Authority epoch for the signing key (>= 1).
-        #[arg(long, default_value_t = 1)]
-        epoch: u32,
-        /// Ed25519 PKCS#8 key file to sign with.
-        #[arg(long)]
-        key: std::path::PathBuf,
-        /// Optional companion output path (defaults to `<file>.dynoattest`).
-        #[arg(long)]
-        out: Option<std::path::PathBuf>,
-    },
-    /// Compare two historical file revisions across commits or offline archives without extracting files to disk.
-    HistoricalDiff {
-        /// Repository database path (optional if --archive is provided, or DYNODOC_REPO).
-        #[arg(long, env = "DYNODOC_REPO")]
-        repository: Option<std::path::PathBuf>,
-        /// Project UUID (defaults to nil UUID if omitting repository, or DYNODOC_PROJECT).
-        #[arg(
-            long,
-            env = "DYNODOC_PROJECT",
-            default_value = "00000000-0000-0000-0000-000000000000"
-        )]
-        project: Uuid,
-        /// First commit address.
-        #[arg(long = "commit-a")]
-        commit_a: String,
-        /// Path in first commit.
-        #[arg(long = "path-a")]
-        path_a: Option<String>,
-        /// Second commit address.
-        #[arg(long = "commit-b")]
-        commit_b: String,
-        /// Path in second commit (defaults to path-a if omitted).
-        #[arg(long = "path-b")]
-        path_b: Option<String>,
-        /// Common path in both commits (shorthand for same path comparison).
-        #[arg(long)]
-        path: Option<String>,
-        /// Optional offline archive file (.dynoarc) to diff against.
-        #[arg(long)]
-        archive: Option<std::path::PathBuf>,
-        /// Emit structural diff as JSON.
-        #[arg(long)]
-        json: bool,
+    /// Offline transparency bundle and anchor verification.
+    Transparency {
+        #[command(subcommand)]
+        action: transparency::Action,
     },
 }
 
@@ -224,17 +193,27 @@ fn main() -> anyhow::Result<()> {
 #[tokio::main]
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let default_filter = if cli.verbose {
+        "info"
+    } else if cli.quiet {
+        "error"
+    } else {
+        "warn"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| default_filter.into()),
         )
         .with_writer(std::io::stderr)
         .init();
     private_file::allow_insecure(cli.allow_insecure_key_file);
     passphrase::set_file(cli.passphrase_file);
+    let quiet_output = cli.quiet;
+    let json_output = cli.json;
     match cli.command {
-        Command::ExportToken(options) => export_token::run(options).await,
-        Command::Sync(options) => sync::run(options).await,
+        Command::ExportToken(options) => export_token::run_with_options(options, json_output).await,
+        Command::Sync(options) => sync::run_with_options(options, quiet_output, json_output).await,
         Command::Mcp(options) => mcp::run(options).await,
         Command::Device { action } => device::run(action),
         Command::E2ee(options) => e2ee::run(options).await,
@@ -246,45 +225,49 @@ async fn run() -> anyhow::Result<()> {
             branch,
             action,
         } => {
+            let cwd = std::env::current_dir().context("reading current working directory")?;
+            let cfg = config::Config::load_for(&cwd)?;
+            let discovered_repo = cfg
+                .repo
+                .or_else(|| repository::discover_repo().ok().flatten());
+            let resolved_journal = journal
+                .or(cfg.journal)
+                .or_else(|| discovered_repo.as_deref().map(config::default_journal_for))
+                .unwrap_or_else(|| std::path::PathBuf::from(".dynodoc/receipts.sqlite"));
+            let resolved_project = match project.or(cfg.project) {
+                Some(p) => p,
+                None => match discovered_repo.as_deref() {
+                    Some(path) if path.is_file() => repository::inspect_project(path).await?,
+                    _ => anyhow::bail!(
+                        "--project (or DYNODOC_PROJECT / .dynodoc/repo.sqlite) is required for receipt commands"
+                    ),
+                },
+            };
+            let resolved_branch = branch.or(cfg.branch).unwrap_or_else(|| "main".to_string());
             receipt::run(
-                journal,
+                resolved_journal,
                 engine_core::repository::attestation::Scope {
                     authority,
-                    project,
-                    branch,
+                    project: resolved_project,
+                    branch: resolved_branch,
                 },
                 action,
             )
             .await
         }
-        Command::Repository {
-            path,
-            project,
-            action,
-        } => repository::run(path, project, action).await,
         Command::Repo {
             repo,
             project,
             action,
-        } => repository::run_repo(repo, project, action).await,
+        } => repository::run_repo_with_options(repo, project, action, json_output).await,
         Command::Transparency { action } => transparency::run(action).await,
-        Command::ArchiveVerify {
-            file,
-            project,
-            expect_head,
-        } => archive_verify(file, project, expect_head).await,
-        Command::StateExportVerify {
-            file,
-            project,
-            expect_commit,
-            path,
-            attestation,
-            trusted_key,
-            min_epoch,
-            max_epoch,
-            signature_only,
-        } => {
-            state_export_verify_full(
+        Command::Verify { action } => match action {
+            VerifyAction::Archive {
+                file,
+                project,
+                expect_head,
+            } => archive_verify(file, project, expect_head).await,
+            VerifyAction::StateExport {
                 file,
                 project,
                 expect_commit,
@@ -294,44 +277,22 @@ async fn run() -> anyhow::Result<()> {
                 min_epoch,
                 max_epoch,
                 signature_only,
-            )
-            .await
-        }
-        Command::StateExportAttest {
-            file,
-            project,
-            commit,
-            epoch,
-            key,
-            out,
-        } => state_export_attest(file, project, commit, epoch, key, out).await,
-        Command::HistoricalDiff {
-            repository,
-            project,
-            commit_a,
-            path_a,
-            commit_b,
-            path_b,
-            path,
-            archive,
-            json,
-        } => {
-            let repo_path = repository.unwrap_or_else(|| std::path::PathBuf::from(":memory:"));
-            repository::run(
-                repo_path,
-                project,
-                repository::Action::HistoricalDiff {
-                    commit_a,
-                    path_a,
-                    commit_b,
-                    path_b,
+            } => {
+                state_export_verify_full(
+                    file,
+                    project,
+                    expect_commit,
                     path,
-                    archive,
-                    json,
-                },
-            )
-            .await
-        }
+                    attestation,
+                    trusted_key,
+                    min_epoch,
+                    max_epoch,
+                    signature_only,
+                )
+                .await
+            }
+            VerifyAction::Transparency { action } => transparency::run(action).await,
+        },
     }
 }
 
@@ -482,6 +443,8 @@ pub async fn state_export_verify_full(
 }
 
 /// Sign an exported state file and emit a companion .dynoattest provenance attestation.
+#[cfg(test)]
+#[allow(dead_code)]
 async fn state_export_attest(
     file: std::path::PathBuf,
     project: Uuid,
@@ -533,9 +496,9 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn repo_shorthand_and_positional_repository_parse_identically() {
+    fn repo_subcommand_parses_with_and_without_flags() {
         let project = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
-        let shorthand = Cli::try_parse_from([
+        let with_flags = Cli::try_parse_from([
             "dynodoc",
             "repo",
             "--repo",
@@ -545,7 +508,7 @@ mod tests {
             "storage",
         ])
         .unwrap();
-        match shorthand.command {
+        match with_flags.command {
             Command::Repo {
                 repo,
                 project: parsed_project,
@@ -567,25 +530,28 @@ mod tests {
             }
         ));
 
-        let positional = Cli::try_parse_from([
+        // Legacy `repository` top-level command was removed in the clean cutover.
+        assert!(Cli::try_parse_from([
             "dynodoc",
             "repository",
             "local.sqlite",
             "11111111-1111-4111-8111-111111111111",
             "storage",
         ])
-        .unwrap();
-        match positional.command {
-            Command::Repository {
-                path,
-                project: parsed_project,
-                action: repository::Action::Storage,
-            } => {
-                assert_eq!(path, std::path::PathBuf::from("local.sqlite"));
-                assert_eq!(parsed_project, project);
-            }
-            _ => panic!("expected Command::Repository with Storage action"),
-        }
+        .is_err());
+
+        // `verify` groups offline archive, state-export, and transparency checks.
+        assert!(Cli::try_parse_from([
+            "dynodoc",
+            "verify",
+            "archive",
+            "hist.dynoarc",
+            "--project",
+            "11111111-1111-4111-8111-111111111111",
+            "--expect-head",
+            &"a".repeat(64),
+        ])
+        .is_ok());
     }
 
     #[test]
@@ -604,24 +570,22 @@ mod tests {
             .unwrap();
         assert_eq!(project_arg.get_env(), Some(OsStr::new("DYNODOC_PROJECT")));
 
-        let diff_cmd = cmd
-            .find_subcommand("historical-diff")
-            .expect("historical-diff subcommand");
-        let diff_repo = diff_cmd
-            .get_arguments()
-            .find(|a| a.get_id() == "repository")
-            .unwrap();
-        assert_eq!(diff_repo.get_env(), Some(OsStr::new("DYNODOC_REPO")));
-        let diff_proj = diff_cmd
+        let verify_cmd = cmd.find_subcommand("verify").expect("verify subcommand");
+        let archive_verify_cmd = verify_cmd
+            .find_subcommand("archive")
+            .expect("verify archive subcommand");
+        let archive_proj = archive_verify_cmd
             .get_arguments()
             .find(|a| a.get_id() == "project")
             .unwrap();
-        assert_eq!(diff_proj.get_env(), Some(OsStr::new("DYNODOC_PROJECT")));
+        assert_eq!(archive_proj.get_env(), Some(OsStr::new("DYNODOC_PROJECT")));
 
         let sync_cmd = cmd.find_subcommand("sync").expect("sync subcommand");
         for (arg_id, expected_env) in [
+            ("repo", "DYNODOC_REPO"),
+            ("project", "DYNODOC_PROJECT"),
             ("remote", "DYNODOC_REMOTE"),
-            ("device_key", "DYNODOC_KEY"),
+            ("key", "DYNODOC_KEY"),
             ("journal", "DYNODOC_JOURNAL"),
             ("branch", "DYNODOC_BRANCH"),
         ] {
@@ -631,5 +595,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing sync arg {arg_id}"));
             assert_eq!(arg.get_env(), Some(OsStr::new(expected_env)), "{arg_id}");
         }
+        Cli::command().debug_assert();
     }
 }

@@ -79,7 +79,7 @@ static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
 
 /// A key for the commands that only need signatures (`device public-key`, `device prove`,
 /// `repository commit`, `repository recover`, `repository merge` and `relocate`, `receipt sign`;
-/// `sync --device-key` and `mcp` take a [`SharedSigner`]): a key file, or a key on a PKCS#11 token when
+/// `sync --key` and `mcp` take a [`SharedSigner`]): a key file, or a key on a PKCS#11 token when
 /// the path is a `pkcs11:` URI (see [`crate::token`]).
 pub(crate) fn load_signer(path: &Path) -> anyhow::Result<Box<dyn engine_core::repository::Signer>> {
     match path.to_str().and_then(|p| p.strip_prefix("pkcs11:")) {
@@ -135,7 +135,7 @@ pub(crate) fn load_with(path: &Path, sources: &Sources) -> anyhow::Result<Ed2551
 /// encryption key, both wiped on drop. A `dynodoc-key-v2` file carries its own encryption
 /// key (decision 035, owner decision of 6 November 2026). A v1 or plain file still opens:
 /// its encryption key is derived from the signing seed as before, and `legacy` is true so
-/// the caller can point to `device upgrade-key`.
+/// the caller can point to `dynodoc device protect`.
 pub(crate) fn load_device_keys(path: &Path, sources: &Sources) -> anyhow::Result<DeviceKeys> {
     with_keys(path, sources, |pkcs8, encryption| {
         parse(pkcs8)?;

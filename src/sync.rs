@@ -40,52 +40,44 @@ const GRAPH_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Args)]
 pub struct Options {
-    /// Local SQLite repository; fetch adds verified history but never changes its branches.
-    repository: PathBuf,
-    project: Uuid,
-    /// Independently prepared JSON with version, url, authority and public_key. Or the variable DYNODOC_REMOTE.
+    /// Local SQLite repository (defaults to `.dynodoc/repo.sqlite`, config, or `DYNODOC_REPO`).
+    #[arg(long, env = "DYNODOC_REPO")]
+    pub(crate) repo: Option<PathBuf>,
+    /// Project UUID (auto-detected from repository/config or `DYNODOC_PROJECT`).
+    #[arg(long, env = "DYNODOC_PROJECT")]
+    pub(crate) project: Option<Uuid>,
+    /// Independently prepared remote.json (or `DYNODOC_REMOTE` / config).
     #[arg(long, env = "DYNODOC_REMOTE")]
-    remote: PathBuf,
+    pub(crate) remote: Option<PathBuf>,
     /// Account access token in a private file; never pass the token as an argument.
-    #[arg(long, conflicts_with = "device_key")]
-    token_file: Option<PathBuf>,
-    /// Private file with the account refresh token. On a 401 the command calls
-    /// /auth/refresh and atomically replaces this file (and --token-file).
-    #[arg(long, conflicts_with = "device_key")]
-    refresh_token_file: Option<PathBuf>,
-    /// Enrolled Ed25519 key file: unencrypted DER PKCS#8 or an encrypted
-    /// dynodoc-key-v1 file (passphrase from --passphrase-file, the
-    /// DYNODOC_KEY_PASSPHRASE_FILE variable, a prompt, or an OS keystore binding).
-    /// Obtains and renews short-lived tokens for this project in memory; no token or
-    /// refresh secret is stored. The key must be granted this project in your
-    /// profile (signing keys), unless it is an older all-projects key. On Unix a key
-    /// readable by group or others is refused. Or the variable DYNODOC_KEY.
+    #[arg(long, conflicts_with = "key")]
+    pub(crate) token_file: Option<PathBuf>,
+    /// Private file with the account refresh token.
+    #[arg(long, conflicts_with = "key")]
+    pub(crate) refresh_token_file: Option<PathBuf>,
+    /// Enrolled Ed25519 key file (or `DYNODOC_KEY` / config).
     #[arg(long, env = "DYNODOC_KEY")]
-    device_key: Option<PathBuf>,
-    /// Separate durable client receipt journal (must not be the repository database). Or the variable DYNODOC_JOURNAL.
+    pub(crate) key: Option<PathBuf>,
+    /// Separate durable client receipt journal (defaults to `<repo-dir>/receipts.sqlite` or `DYNODOC_JOURNAL`).
     #[arg(long, env = "DYNODOC_JOURNAL")]
-    journal: PathBuf,
-    /// Remote branch name. Or the variable DYNODOC_BRANCH.
+    pub(crate) journal: Option<PathBuf>,
+    /// Remote branch name (defaults to config, `DYNODOC_BRANCH`, or "main").
     #[arg(long, env = "DYNODOC_BRANCH")]
-    branch: String,
+    pub(crate) branch: Option<String>,
     /// Synthetic local tests only. HTTPS is required for other addresses.
     #[arg(long)]
-    allow_loopback_http: bool,
-    /// Explicit re-pin across a recorded authority break: the new authority public
-    /// key (64 hex characters), obtained independently of the server. The next
-    /// receipt must extend this journal's pinned chain; the break stays recorded.
+    pub(crate) allow_loopback_http: bool,
+    /// Explicit re-pin across a recorded authority break: the new authority public key.
     #[arg(long, value_name = "PUBLIC_KEY")]
-    accept_authority_break: Option<String>,
-    /// Transparency trust policy (log key, witnesses, quorum, freshness). With it,
-    /// fetch, pull and push report the head receipt's assurance level (L0 to L3) and
-    /// the journal remembers checkpoints that reached L2. Without it nothing changes.
+    pub(crate) accept_authority_break: Option<String>,
+    /// Transparency trust policy (log key, witnesses, quorum, freshness).
     #[arg(long)]
-    transparency_policy: Option<PathBuf>,
+    pub(crate) transparency_policy: Option<PathBuf>,
     /// Refuse to advance the tracked pin (fetch, pull) below this level.
     #[arg(long, value_enum, requires = "transparency_policy")]
-    require_level: Option<RequiredLevel>,
+    pub(crate) require_level: Option<RequiredLevel>,
     #[command(subcommand)]
-    action: Action,
+    pub(crate) action: Action,
 }
 fn parse_address(s: &str) -> Result<Address, String> {
     Address::try_from(s.to_string()).map_err(|e| e.to_string())
@@ -113,12 +105,10 @@ pub enum Action {
         /// Independently supplied expected tip commit address.
         #[arg(long, value_parser = parse_address, requires = "verify")]
         expect_tip: Option<Address>,
-        /// Format output as stable JSON instead of human-readable text.
-        #[arg(long)]
-        json: bool,
     },
     /// Preview every newly visible commit (including ancestry/recovery sources).
     Plan {
+        /// Candidate commit address or local branch name (e.g. `main`).
         candidate: String,
         /// Write a new file; refuses to overwrite an existing review plan.
         #[arg(long)]
@@ -127,14 +117,21 @@ pub enum Action {
         #[arg(long)]
         publish_only: bool,
     },
-    /// Execute an explicitly reviewed plan; never publishes unlisted dependencies.
-    Push { plan: PathBuf },
+    /// Publish commits to the remote branch (`--plan FILE`, or interactive prompt on a TTY).
+    Push {
+        /// Reviewed plan file from `sync plan`. Required when non-interactive.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Target commit address or branch name when pushing interactively without `--plan`.
+        #[arg(conflicts_with = "plan")]
+        target: Option<String>,
+    },
     /// Retrieve the selected branch's signed history and advance its separate pin.
     Fetch,
-    /// Fetch and fast-forward an explicitly selected local branch using exact local CAS.
-    /// Divergent history needs a separate comparison/merge. Never writes a native file.
+    /// Fetch and fast-forward a local branch (defaults to `--branch` / "main", auto-CAS when omitted).
     Pull {
-        local_branch: String,
+        /// Local branch to fast-forward (defaults to `--branch` or "main").
+        local_branch: Option<String>,
         #[arg(long, requires = "expected_generation")]
         expected: Option<String>,
         #[arg(long, requires = "expected")]
@@ -158,9 +155,6 @@ pub enum Action {
         /// Compare node-level details for an exact file path.
         #[arg(long)]
         path: Option<String>,
-        /// Format output as stable JSON instead of human-readable text.
-        #[arg(long)]
-        json: bool,
     },
     /// Export an exact historical file from authorized remote history as normalized state.
     ExportFile {
@@ -198,17 +192,11 @@ pub enum ReleaseAction {
         /// Exhaustively follow pagination cursors.
         #[arg(long, conflicts_with = "limit", conflicts_with = "after")]
         all: bool,
-        /// Format output as JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect a single remote release by name.
     Show {
         /// Release name.
         name: String,
-        /// Format output as JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Pin the accepted protected main head as an immutable named release.
     Create {
@@ -217,9 +205,6 @@ pub enum ReleaseAction {
         /// Expected commit address that must match the accepted main head.
         #[arg(long, visible_alias = "expected", value_name = "ADDRESS")]
         expected_commit: String,
-        /// Format output as JSON.
-        #[arg(long)]
-        json: bool,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -262,14 +247,29 @@ fn device_scopes(action: &Action) -> Vec<String> {
 
 /// Build the network client. A device key asks only for the scopes this action
 /// needs (see [`device_scopes`]).
+#[cfg_attr(not(test), allow(dead_code))]
 fn credentials(options: &Options, remote: Remote) -> anyhow::Result<Client> {
+    resolve_credentials(
+        options,
+        options.project.unwrap_or_else(Uuid::nil),
+        options.key.as_deref(),
+        remote,
+    )
+}
+
+fn resolve_credentials(
+    options: &Options,
+    project: Uuid,
+    key_path: Option<&Path>,
+    remote: Remote,
+) -> anyhow::Result<Client> {
     let loopback = options.allow_loopback_http;
-    if let Some(path) = &options.device_key {
+    if let Some(path) = key_path {
         let scopes = device_scopes(&options.action);
         let key = crate::signing::SharedSigner::load(path)?;
         return Client::with_credential(
             remote,
-            options.project,
+            project,
             Credential::Device { key, scopes },
             None,
             loopback,
@@ -300,7 +300,7 @@ fn credentials(options: &Options, remote: Remote) -> anyhow::Result<Client> {
                 .filter(|t| !t.is_empty());
             Client::with_credential(
                 remote,
-                options.project,
+                project,
                 Credential::Refresh {
                     refresh_file: refresh_file.clone(),
                     access_file: access_file.clone(),
@@ -309,52 +309,109 @@ fn credentials(options: &Options, remote: Remote) -> anyhow::Result<Client> {
                 loopback,
             )
         }
-        (None, Some(path)) => Client::new(remote, options.project, &token(path)?, loopback),
+        (None, Some(path)) => Client::new(remote, project, &token(path)?, loopback),
         (None, None) => {
-            anyhow::bail!("provide --device-key, or --token-file and/or --refresh-token-file")
+            anyhow::bail!("provide --key, or --token-file and/or --refresh-token-file")
         }
     }
 }
 fn read(path: &Path, cap: usize) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    std::fs::File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
         .take(cap as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= cap, "input exceeds byte limit");
+    ensure!(bytes.len() <= cap, "{} exceeds byte limit", path.display());
     Ok(bytes)
 }
 
+#[cfg(test)]
 pub async fn run(options: Options) -> anyhow::Result<()> {
+    run_with_options(options, false, false).await
+}
+
+#[cfg(test)]
+pub async fn run_json(options: Options) -> anyhow::Result<()> {
+    run_with_options(options, false, true).await
+}
+
+pub async fn run_with_options(
+    options: Options,
+    _quiet: bool,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+
+    let branch = options
+        .branch
+        .clone()
+        .or(cfg.branch)
+        .unwrap_or_else(|| "main".to_string());
     ensure!(
-        engine_core::repository::valid_branch(&options.branch),
+        engine_core::repository::valid_branch(&branch),
         "invalid branch"
     );
-    let remote: Remote = serde_json::from_slice(&read(&options.remote, 8192)?)?;
+
+    let remote_path = options
+        .remote
+        .clone()
+        .or_else(|| cfg.remote.clone().map(PathBuf::from))
+        .ok_or_else(|| anyhow!("--remote (or DYNODOC_REMOTE / config remote) is required"))?;
+    let remote: Remote = serde_json::from_slice(&read(&remote_path, 8192)?)?;
+
+    let discovered_repo = options
+        .repo
+        .clone()
+        .or(cfg.repo.clone())
+        .or_else(|| crate::repository::discover_repo().ok().flatten());
+
+    let resolved_project = match options.project.or(cfg.project) {
+        Some(p) => p,
+        None => match discovered_repo.as_deref() {
+            Some(path) if path.is_file() => crate::repository::inspect_project(path).await?,
+            _ => anyhow::bail!(
+                "--project (or DYNODOC_PROJECT / initialized .dynodoc/repo.sqlite) is required"
+            ),
+        },
+    };
+    let resolved_key = options.key.clone().or(cfg.key.clone());
+
     let scope = Scope {
         authority: remote.authority,
-        project: options.project,
-        branch: options.branch.clone(),
+        project: resolved_project,
+        branch: branch.clone(),
     };
     if let Action::Release { ref action } = options.action {
-        let mut client = credentials(&options, remote)?;
+        let mut client =
+            resolve_credentials(&options, resolved_project, resolved_key.as_deref(), remote)?;
         if let Some(key) = options.accept_authority_break.clone() {
             client = client.accepting_break(key)?;
         }
         client.authority().await?;
-        let output = handle_release(&client, action.clone()).await?;
+        let output = handle_release(&client, action.clone(), json_output).await?;
         println!("{output}");
         return Ok(());
     }
+    let repo_path = discovered_repo.ok_or_else(|| {
+        anyhow!("no repository found in current or parent directories (run 'dynodoc repo init' or pass --repo)")
+    })?;
+    let journal_path = options
+        .journal
+        .clone()
+        .or(cfg.journal)
+        .unwrap_or_else(|| crate::config::default_journal_for(&repo_path));
     // Open the repository first so the journal refuses aliases to it, even on first use.
-    let repo = LocalRepository::open(&options.repository, options.project).await?;
-    let journal = ReceiptJournal::open(&options.journal).await?;
+    let repo = LocalRepository::open(&repo_path, resolved_project).await?;
+    let journal = ReceiptJournal::open(&journal_path).await?;
     let result: anyhow::Result<SyncOutput> = async {
         if matches!(options.action, Action::Tracking) {
             return Ok(SyncOutput::Json(serde_json::to_value(
                 journal.pin(&scope).await?,
             )?));
         }
-        let mut client = credentials(&options, remote)?;
+        let mut client =
+            resolve_credentials(&options, resolved_project, resolved_key.as_deref(), remote)?;
         if let Some(key) = options.accept_authority_break.clone() {
             client = client.accepting_break(key)?;
         }
@@ -364,22 +421,17 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         let transparency_policy = options.transparency_policy.clone();
         let require_level = options.require_level;
         match options.action {
-            Action::Compare {
-                from,
-                to,
-                path,
-                json,
-            } => {
+            Action::Compare { from, to, path } => {
                 if let Some(path) = path {
                     let report = compare_file(&client, &from, &to, &path).await?;
-                    if json {
+                    if json_output {
                         Ok(SyncOutput::Json(format_file_compare_json(&report)?))
                     } else {
                         Ok(SyncOutput::Text(format_file_compare_text(&report)))
                     }
                 } else {
                     let report = compare(&client, &from, &to).await?;
-                    if json {
+                    if json_output {
                         Ok(SyncOutput::Json(format_compare_json(&report)?))
                     } else {
                         Ok(SyncOutput::Text(format_compare_text(&report)))
@@ -393,7 +445,6 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 all,
                 verify,
                 expect_tip,
-                json,
             } => {
                 if verify {
                     ensure!(
@@ -427,7 +478,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                     expect_tip.as_ref(),
                 )
                 .await?;
-                if json {
+                if json_output {
                     Ok(SyncOutput::Json(format_log_json(&log_res)?))
                 } else {
                     Ok(SyncOutput::Text(format_log_text(&log_res)))
@@ -438,12 +489,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 out,
                 publish_only,
             } => {
+                let candidate_addr = crate::repository::resolve_commit_ref(&repo, &candidate).await?;
                 let plan = plan(
                     &repo,
                     &client,
                     &journal,
                     &scope,
-                    Address::try_from(candidate)?,
+                    candidate_addr,
                     !publish_only,
                 )
                 .await?;
@@ -458,8 +510,55 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 file.sync_all()?;
                 Ok(SyncOutput::Json(json!({"commits_to_publish":plan.publish.len(),"candidate":plan.candidate,"update_branch":plan.update_branch,"expected":plan.expected,"instruction":"Review the complete plan, including parent and recovery commits, before sync push."})))
             }
-            Action::Push { plan: input } => {
-                let approved: Plan = serde_json::from_slice(&read(&input, MAX_PLAN_BYTES)?)?;
+            Action::Push {
+                plan: input_plan,
+                target,
+            } => {
+                let approved: Plan = match input_plan {
+                    Some(input) => serde_json::from_slice(&read(&input, MAX_PLAN_BYTES)?)?,
+                    None => {
+                        let target_ref = target.as_deref().unwrap_or(&scope.branch);
+                        let candidate_addr =
+                            crate::repository::resolve_commit_ref(&repo, target_ref).await?;
+                        let computed =
+                            plan(&repo, &client, &journal, &scope, candidate_addr, true).await?;
+                        use std::io::{BufRead, IsTerminal, Write};
+                        if !std::io::stdin().is_terminal() {
+                            anyhow::bail!(
+                                "--plan is required when stdin is not a terminal; generate and push a plan with:\n  dynodoc sync plan {target_ref} --out plan.json\n  dynodoc sync push --plan plan.json"
+                            );
+                        }
+                        eprintln!(
+                            "Ready to publish {} commit(s) to branch '{}' (candidate {}):",
+                            computed.publish.len(),
+                            scope.branch,
+                            computed.candidate.as_str()
+                        );
+                        for signed in computed.publish.iter().take(10) {
+                            let addr = signed.verify().map(|a| a.as_str().to_string()).unwrap_or_default();
+                            let short = &addr[..addr.len().min(12)];
+                            let summary = signed.commit.message.lines().next().unwrap_or("");
+                            eprintln!("  - {short}  {summary}");
+                        }
+                        if computed.publish.len() > 10 {
+                            eprintln!("  ... and {} more", computed.publish.len() - 10);
+                        }
+                        eprint!(
+                            "Push {} commit(s) to {}? [y/N]: ",
+                            computed.publish.len(),
+                            scope.branch
+                        );
+                        let _ = std::io::stderr().flush();
+                        let mut answer = String::new();
+                        std::io::stdin().lock().read_line(&mut answer)?;
+                        let trimmed = answer.trim();
+                        ensure!(
+                            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"),
+                            "push cancelled by user"
+                        );
+                        computed
+                    }
+                };
                 let mut result = push(&repo, &client, &journal, &scope, approved).await?;
                 // The inclusion of the new receipt is usually pending: report, never fail.
                 if transparency_policy.is_some() {
@@ -500,12 +599,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 expected,
                 expected_generation,
             } => {
+                let local_branch = local_branch.unwrap_or_else(|| branch.clone());
                 let expected = match (expected, expected_generation) {
                     (Some(address), Some(generation)) => Some(Head {
                         commit: Address::try_from(address)?,
                         generation,
                     }),
-                    (None, None) => None,
+                    (None, None) => repo.head(&local_branch).await?,
                     _ => anyhow::bail!(
                         "expected local address and generation must be supplied together"
                     ),
@@ -530,7 +630,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             Action::ExportFile { commit, path, out } => {
                 let address = Address::try_from(commit.clone())
                     .map_err(|e| anyhow!("invalid commit address: {e}"))?;
-                transfer::export_file(&client, options.project, &address, &path, &out).await?;
+                transfer::export_file(&client, resolved_project, &address, &path, &out).await?;
                 Ok(SyncOutput::Json(json!({
                     "commit": commit,
                     "path": path,
@@ -593,7 +693,7 @@ async fn pull(
     );
     ensure!(
         repo.head(branch).await?.as_ref() == expected,
-        "local branch changed; inspect its current address and generation"
+        "local branch '{branch}' changed; run `dynodoc sync pull {branch}` or inspect `dynodoc repo head {branch}`"
     );
     let receipt = client
         .head(scope)
@@ -612,11 +712,17 @@ async fn pull(
                 json!({"local_head":head,"remote_head":receipt.receipt.head,"local_branch_changed":false,"native_file_changed":false}),
             );
         }
+        let local_hex = head.commit.as_str();
+        let remote_hex = receipt.receipt.head.commit.as_str();
         ensure!(
             repo.merge_bases(&head.commit, &receipt.receipt.head.commit)
                 .await?
                 .contains(&head.commit),
-            "local history diverged; fetched history is retained, compare and resolve explicitly"
+            "local branch '{branch}' ({local_hex}) diverged from remote ({remote_hex}); fetched history is retained.\n\
+             Compare and merge:\n  \
+             dynodoc repo merge-bases {local_hex} {remote_hex}\n  \
+             dynodoc repo compare <base> {local_hex} {remote_hex}\n  \
+             dynodoc repo merge {local_hex} {remote_hex} --same-file-merge clean --update-branch --branch {branch} --message \"Merge remote changes\""
         );
     }
     let head = repo
@@ -1061,19 +1167,19 @@ impl std::fmt::Display for SyncOutput {
     }
 }
 
-async fn handle_release(client: &Client, action: ReleaseAction) -> anyhow::Result<SyncOutput> {
+async fn handle_release(
+    client: &Client,
+    action: ReleaseAction,
+    json: bool,
+) -> anyhow::Result<SyncOutput> {
     match action {
-        ReleaseAction::List {
-            after,
-            limit,
-            all,
-            json,
-        } => release_list(client, after.as_deref(), limit, all, json).await,
-        ReleaseAction::Show { name, json } => release_show(client, &name, json).await,
+        ReleaseAction::List { after, limit, all } => {
+            release_list(client, after.as_deref(), limit, all, json).await
+        }
+        ReleaseAction::Show { name } => release_show(client, &name, json).await,
         ReleaseAction::Create {
             name,
             expected_commit,
-            json,
         } => {
             let commit_addr = Address::try_from(expected_commit)
                 .map_err(|e| anyhow!("invalid expected commit address: {e}"))?;
@@ -1557,7 +1663,10 @@ pub fn format_log_text(result: &RemoteLogResult) -> String {
                 out.push_str(&format!("Parent: {}\n", parent.as_str()));
             }
             out.push_str(&format!("Author: {}\n", entry.author_key));
-            out.push_str(&format!("Date:   {}\n", entry.authored_at_ms));
+            let formatted_date = chrono::DateTime::from_timestamp_millis(entry.authored_at_ms)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| entry.authored_at_ms.to_string());
+            out.push_str(&format!("Date:   {}\n", formatted_date));
             out.push('\n');
             match &entry.message {
                 engine_core::repository::log::BoundedMessage::Value(msg) => {

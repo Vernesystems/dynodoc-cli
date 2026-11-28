@@ -5,10 +5,11 @@ description: Read Dynodoc files (documents, spreadsheets, presentations) with th
 
 # Reading and proposing changes in Dynodoc
 
-Look at your tool list. With `files`, `outline`, `read`, `find`, `diff` and `status` only, this
-connection is read-only: no tool edits a file, proposes a change or approves anything. If the
-user wants a change, say what to change and where; a person makes it in Dynodoc. With `propose`
-and `submit` as well, the owner switched on proposals; see "Proposing changes" below.
+Look at your tool list. With `files`, `outline`, `read`, `find`, `diff`, `status` and
+`memory` only (the seven read tools), this connection is read-only: no tool edits a file,
+proposes a change or approves anything. If the user wants a change, say what to change and
+where; a person makes it in Dynodoc. With `propose`, `submit` and `remember` as well (10
+tools total), the owner switched on proposals; see "Proposing changes" below.
 
 ## Order of work
 

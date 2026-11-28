@@ -1,4 +1,4 @@
-//! `engine-cli escrow`: the offline escrow ceremony of encrypted projects (clients document
+//! `dynodoc escrow`: the offline escrow ceremony of encrypted projects (clients document
 //! 11.2, decision 041; pre-release, not independently reviewed). Run it on an offline machine:
 //! `create` makes the escrow secret, splits it into custodian shares (threshold `t` of `n`,
 //! Shamir over GF(2^8) by `vsss-rs`), verifies the split by reconstructing, writes one private

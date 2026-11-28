@@ -66,40 +66,29 @@ fn the_server_definition_launches_the_real_binary_with_flags_it_accepts() {
         .iter()
         .map(|a| a.as_str().unwrap())
         .collect();
-    assert_eq!(args[0], "mcp");
+    assert_eq!(args, ["mcp"]);
 
-    // Every flag the plugin passes is one `mcp --help` documents.
+    // `dynodoc mcp --help` documents the options and env vars.
     let help = Command::new(env!("CARGO_BIN_EXE_dynodoc"))
         .args(["mcp", "--help"])
         .output()
         .unwrap();
     let help = String::from_utf8_lossy(&help.stdout).into_owned();
-    let flags: Vec<&&str> = args.iter().filter(|a| a.starts_with("--")).collect();
-    assert!(flags.len() >= 3);
-    for flag in &flags {
+    for flag in ["--remote", "--project", "--key"] {
         assert!(
-            help.contains(**flag),
+            help.contains(flag),
             "{flag} is not an option of `dynodoc mcp`"
         );
     }
 
-    // The placeholders are environment variables the setup guide names.
+    // The environment variables are documented in the setup guide.
     let guide = read(root().join("docs/AI-AGENT-CLAUDE-SETUP.md"));
-    let mut variables = Vec::new();
-    for arg in &args {
-        if let Some(name) = arg.strip_prefix("${").and_then(|a| a.strip_suffix('}')) {
-            assert!(name.starts_with("DYNODOC_"), "{name}");
-            assert!(
-                guide.contains(name),
-                "the setup guide does not mention {name}"
-            );
-            variables.push(name);
-        }
+    for name in ["DYNODOC_REMOTE", "DYNODOC_PROJECT", "DYNODOC_KEY"] {
+        assert!(
+            guide.contains(name),
+            "the setup guide does not mention {name}"
+        );
     }
-    assert_eq!(
-        variables,
-        ["DYNODOC_REMOTE", "DYNODOC_PROJECT", "DYNODOC_KEY"]
-    );
 
     // The one optional variable is the write switch, passed through `env`, and it defaults to
     // off: unset gives `off`, and an expansion that never happens leaves text that is not a
@@ -113,19 +102,13 @@ fn the_server_definition_launches_the_real_binary_with_flags_it_accepts() {
         "the plugin must not force writing on"
     );
 
-    // With those variables filled in (here with files that do not exist) the arguments get
-    // past the parser: the process fails for its inputs, not with a usage error (exit 2).
-    let filled: Vec<String> = args
-        .iter()
-        .map(|a| match *a {
-            "${DYNODOC_REMOTE}" => "missing-remote.json".to_owned(),
-            "${DYNODOC_PROJECT}" => "33333333-3333-4333-8333-333333333333".to_owned(),
-            "${DYNODOC_KEY}" => "missing-key.der".to_owned(),
-            other => other.to_owned(),
-        })
-        .collect();
+    // With those variables filled in via environment (here with files that do not exist) the
+    // arguments get past the parser: the process fails for its inputs, not with a usage error (exit 2).
     let output = Command::new(env!("CARGO_BIN_EXE_dynodoc"))
-        .args(&filled)
+        .args(&args)
+        .env("DYNODOC_REMOTE", "missing-remote.json")
+        .env("DYNODOC_PROJECT", "33333333-3333-4333-8333-333333333333")
+        .env("DYNODOC_KEY", "missing-key.der")
         .env_remove("DYNODOC_WRITE")
         .env("RUST_LOG", "off")
         .stdin(std::process::Stdio::null())
@@ -141,7 +124,10 @@ fn the_server_definition_launches_the_real_binary_with_flags_it_accepts() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--remote"));
     // The same with the switch on: the launch fails for its inputs in the same way.
     let on = Command::new(env!("CARGO_BIN_EXE_dynodoc"))
-        .args(&filled)
+        .args(&args)
+        .env("DYNODOC_REMOTE", "missing-remote.json")
+        .env("DYNODOC_PROJECT", "33333333-3333-4333-8333-333333333333")
+        .env("DYNODOC_KEY", "missing-key.der")
         .env("DYNODOC_WRITE", "on")
         .env("RUST_LOG", "off")
         .stdin(std::process::Stdio::null())

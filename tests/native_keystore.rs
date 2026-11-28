@@ -1,5 +1,5 @@
-//! The real operating-system key store, end to end through the real `engine-cli`
-//! binary: `device keygen --encrypt --keystore`, opening the key from the store
+//! The real operating-system key store, end to end through the real `dynodoc`
+//! binary: `device keygen --keystore`, opening the key from the store
 //! (macOS Keychain through `/usr/bin/security`, Linux Secret Service through
 //! `secret-tool`, Windows DPAPI), and removing the stored secret again.
 //!
@@ -9,7 +9,7 @@
 //! gnome-keyring on Linux) and runs it with `--ignored`:
 //!
 //! ```text
-//! cargo test -p engine-cli --test native_keystore -- --ignored --nocapture
+//! cargo test -p dynodoc-cli --test native_keystore -- --ignored --nocapture
 //! ```
 //!
 //! Every child process has a hard timeout, because a headless key store that wants
@@ -93,14 +93,7 @@ fn the_native_key_store_holds_the_secret_and_gives_it_back() {
     let plain = dir.join("signing-key-plain.der");
 
     // Create: no passphrase exists anywhere; the secret goes to the OS store.
-    let created = run(&[
-        "device",
-        "keygen",
-        "--encrypt",
-        "--keystore",
-        "--out",
-        s(&key),
-    ]);
+    let created = run(&["device", "keygen", "--keystore", "--out", s(&key)]);
     assert!(
         created.status.success(),
         "keygen --keystore failed: {}",

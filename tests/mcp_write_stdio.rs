@@ -1,4 +1,4 @@
-//! The real `engine-cli mcp` process and its write switch, against a loopback service that
+//! The real `dynodoc mcp` process and its write switch, against a loopback service that
 //! plays the device-session routes and the agent routes: what it asks for, what it lists,
 //! what it sends, and that standard output carries protocol messages and nothing else even
 //! when a write is refused. The service is a stand-in written for this test; nothing here ran
@@ -201,7 +201,7 @@ fn setup(service: &Service) -> (PathBuf, PathBuf, PathBuf) {
     let dir = scratch();
     let key = dir.join("agent.der");
     let output = Command::new(exe())
-        .args(["device", "keygen", "--out"])
+        .args(["device", "keygen", "--plain", "--i-understand", "--out"])
         .arg(&key)
         .stdin(Stdio::null())
         .env("RUST_LOG", "off")
@@ -236,12 +236,7 @@ fn converse(
         .arg("mcp")
         .arg("--remote")
         .arg(&remote)
-        .args([
-            "--project",
-            PROJECT,
-            "--allow-loopback-http",
-            "--device-key",
-        ])
+        .args(["--project", PROJECT, "--allow-loopback-http", "--key"])
         .arg(&key)
         .args(extra)
         .env_remove("DYNODOC_KEY_PASSPHRASE_FILE")

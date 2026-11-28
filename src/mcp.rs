@@ -1,33 +1,14 @@
-//! `engine-cli mcp`: the MCP server for AI agents, over standard input and output. Read-only
+//! `dynodoc mcp`: the MCP server for AI agents, over standard input and output. Read-only
 //! unless `--write` is given.
 //!
-//! The protocol, the tools and the HTTP calls are the `engine-mcp` library
-//! (docs/AI-AGENT-CONNECTORS.md section 11.2). This module supplies what that library
-//! deliberately lacks: the credential. It loads the agent's key file like every other
-//! command (`signing::load`, so encrypted `dynodoc-key-v1` files work, with the passphrase
-//! from `--passphrase-file` or `DYNODOC_KEY_PASSPHRASE_FILE`), and obtains a project device
-//! session with the `content:read` scope through the challenge protocol of
-//! docs/PROJECT-SCOPED-DEVICE-SESSIONS.md (Path A of the connector design, section 4.3).
-//! The one-hour token is held in memory only and renewed shortly before it expires; nothing
-//! is written to disk and nothing but the token's owner (this process) ever sees it.
-//!
 //! **Writing is opt-in.** Without `--write` the session asks for `content:read` and for
-//! nothing else, and the server lists six read tools. With it the session also asks for
-//! `content:propose` and `content:submit` (the service refuses a write scope without the
-//! read scope beside it), and the server lists `propose` and `submit` too. If the service
-//! refuses that set because the key was not granted the write scopes, the session falls back
-//! to `content:read` alone, says so on standard error, and marks its tokens read-only: the
-//! write tools then answer with a plain refusal and the read tools keep working. Nothing here
-//! can merge or approve: an agent only proposes, and a person reviews.
+//! nothing else, and the server lists seven read tools (`files`, `outline`, `read`, `find`,
+//! `diff`, `status`, `memory`). With it the session also asks for `content:propose` and
+//! `content:submit`, and the server lists 10 tools total (`propose`, `submit`, and `remember`
+//! added). If the service refuses that set because the key was not granted write scopes, the
+//! session falls back to `content:read` alone and marks its tokens read-only.
 //!
-//! **Each write is confirmed by a person** (decision 029, [`confirm`]): the Dynodoc desktop
-//! app shows it when it runs, else a native dialog does. The MCP client on standard input
-//! has no way to answer; a decline or no answer within two minutes refuses the call.
-//!
-//! Standard output carries protocol messages and nothing else. Logs go to standard error
-//! (`main` points the subscriber there for this verb), the passphrase prompt writes to
-//! standard error and appears only when standard input is a terminal, which it never is
-//! under an MCP client, and nothing in this module prints.
+//! Standard output carries protocol messages and nothing else during stdio serving.
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 use std::{
@@ -36,8 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{ensure, Context};
-use clap::Args;
+use anyhow::{anyhow, ensure, Context};
+use clap::{Args, Subcommand};
 use engine_core::repository::device_session::{SessionChallenge, SessionProof, TOKEN_TTL_SECONDS};
 use engine_mcp::{
     parse_base, BackendConfig, HttpBackend, Profile, Server, Session, SessionError, Token,
@@ -48,6 +29,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::sync::http::Remote;
+
+pub mod setup;
 
 /// The scope of an agent key's read session (protocol spec 14.2). The service refuses it
 /// for a key that was not enrolled as an agent key and granted this project.
@@ -63,40 +46,44 @@ const MIN_RENEW_GAP: Duration = Duration::from_secs(3);
 
 #[derive(Args)]
 pub struct Options {
-    /// Independently prepared JSON with version, url, authority and public_key: the file
-    /// `sync --remote` reads. Or the variable DYNODOC_REMOTE.
+    /// Independently prepared JSON with version, url, authority and public_key (or `DYNODOC_REMOTE`).
     #[arg(long, env = "DYNODOC_REMOTE")]
-    remote: PathBuf,
-    /// The project this server reads. The key must be enrolled for an AI agent and granted
-    /// this project with the content:read scope in your profile (signing keys). Or the
-    /// variable DYNODOC_PROJECT.
+    remote: Option<PathBuf>,
+    /// Project UUID to connect to (or `DYNODOC_PROJECT`).
     #[arg(long, env = "DYNODOC_PROJECT")]
-    project: Uuid,
-    /// Enrolled Ed25519 agent key file: unencrypted DER PKCS#8 or an encrypted
-    /// dynodoc-key-v1 file (passphrase from --passphrase-file, the
-    /// DYNODOC_KEY_PASSPHRASE_FILE variable, or an OS keystore binding; there is no prompt
-    /// when standard input is the MCP stream). Obtains and renews one-hour tokens in
-    /// memory. On Unix a key readable by group or others is refused. Or the variable
-    /// DYNODOC_KEY.
+    project: Option<Uuid>,
+    /// Enrolled Ed25519 agent key file (or `DYNODOC_KEY`).
     #[arg(long, env = "DYNODOC_KEY")]
-    device_key: PathBuf,
+    key: Option<PathBuf>,
     /// Synthetic local tests only. HTTPS is required for other addresses.
     #[arg(long)]
     allow_loopback_http: bool,
-    /// Also offer the tools propose and submit. The session then asks for content:propose and
-    /// content:submit besides content:read, so the key must have been granted them in your
-    /// profile (signing keys) and the project's write_mode must not be none. An agent only
-    /// proposes: a person reviews and merges, and nothing it sends is live before that. Off
-    /// unless given; the variable DYNODOC_WRITE set to on, yes, true or 1 has the same effect.
-    /// Each write is shown to you for approval in the Dynodoc desktop app, or in a system
-    /// dialog when the app is not running.
+    /// Also offer the tools propose, submit, and remember (or set DYNODOC_WRITE=on|yes|true|1).
     #[arg(long)]
     write: bool,
-    /// With --write: the desktop app's confirmation file (mcp-confirm.json in its local data
-    /// folder). Needed only for a portable copy of the app. Or the variable
-    /// DYNODOC_CONFIRM_FILE.
+    /// With --write: the desktop app's confirmation file (`mcp-confirm.json`).
     #[arg(long, env = "DYNODOC_CONFIRM_FILE")]
     confirm_file: Option<PathBuf>,
+    #[command(subcommand)]
+    action: Option<McpAction>,
+}
+
+#[derive(Subcommand)]
+pub enum McpAction {
+    /// Check remote.json, server reachability, key unlock, write scopes, and confirmation channel.
+    Doctor,
+    /// Print OS-escaped MCP client configuration for a supported AI client.
+    Setup {
+        /// Target AI client.
+        #[arg(value_enum)]
+        client: setup::SetupClient,
+        /// Preview without making any changes on disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Include proposal/write flags (`--write` / `DYNODOC_WRITE=on`) in generated config.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 /// `DYNODOC_WRITE` as an operator would set it: on, yes, true or 1 turn writing on. Anything
@@ -115,7 +102,7 @@ fn write_wanted(value: Option<&str>) -> bool {
     })
 }
 
-fn read_capped(path: &Path, cap: usize) -> anyhow::Result<Vec<u8>> {
+pub(super) fn read_capped(path: &Path, cap: usize) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(cap as u64 + 1)
@@ -125,23 +112,65 @@ fn read_capped(path: &Path, cap: usize) -> anyhow::Result<Vec<u8>> {
 }
 
 pub async fn run(options: Options) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    let resolved_remote = options.remote.or_else(|| cfg.remote.map(PathBuf::from));
+    let resolved_project = options.project.or(cfg.project);
+    let resolved_key = options.key.or(cfg.key);
+
+    if let Some(action) = options.action {
+        return match action {
+            McpAction::Doctor => {
+                let write = options.write || write_from_environment();
+                setup::run_doctor(setup::DoctorArgs {
+                    remote: resolved_remote.as_deref(),
+                    project: resolved_project,
+                    key: resolved_key.as_deref(),
+                    confirm_file: options.confirm_file.as_deref(),
+                    allow_loopback_http: options.allow_loopback_http,
+                    write,
+                })
+                .await
+            }
+            McpAction::Setup {
+                client,
+                dry_run,
+                write,
+            } => setup::run_setup(
+                client,
+                dry_run,
+                write || options.write,
+                resolved_remote.as_deref(),
+                resolved_project,
+                resolved_key.as_deref(),
+            ),
+        };
+    }
+
+    let remote_path = resolved_remote
+        .ok_or_else(|| anyhow!("--remote (or DYNODOC_REMOTE / config) is required"))?;
+    let project = resolved_project
+        .ok_or_else(|| anyhow!("--project (or DYNODOC_PROJECT / config) is required"))?;
+    let key_path =
+        resolved_key.ok_or_else(|| anyhow!("--key (or DYNODOC_KEY / config) is required"))?;
+
     let write = options.write || write_from_environment();
     let remote: Remote = serde_json::from_slice(
-        &read_capped(&options.remote, 8192).context("cannot read the --remote file")?,
+        &read_capped(&remote_path, 8192).context("cannot read the --remote file")?,
     )
     .context("the --remote file is not valid")?;
     ensure!(
-        remote.version == 1 && !remote.authority.is_nil() && !options.project.is_nil(),
+        remote.version == 1 && !remote.authority.is_nil() && !project.is_nil(),
         "invalid remote scope/version"
     );
     let base = parse_base(&remote.url, options.allow_loopback_http)?;
     // Before anything is served: a wrong path or passphrase should stop the launch with a
     // message on stderr, not surface as a tool error on every call.
-    let key = crate::signing::SharedSigner::load(&options.device_key)?;
+    let key = crate::signing::SharedSigner::load(&key_path)?;
     let owned = |scopes: &[&str]| scopes.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let mut session = DeviceSession::new(
         base.clone(),
-        options.project,
+        project,
         remote.authority,
         key,
         owned(if write { &WRITE_SCOPES } else { &SCOPES }),
@@ -149,16 +178,16 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     if write {
         session = session.with_read_fallback(owned(&SCOPES));
     }
-    let backend = HttpBackend::new(BackendConfig::new(base, options.project), session)?;
+    let backend = HttpBackend::new(BackendConfig::new(base, project), session)?;
     let (profile, mode) = if write {
         (Profile::full(), "read and propose")
     } else {
         (Profile::read_only(), "read-only")
     };
-    tracing::info!(project = %options.project, mode, "dynodoc MCP server ready on stdio");
+    tracing::info!(project = %project, mode, "dynodoc MCP server ready on stdio");
     let server = if write {
         let confirmer = confirm::Confirmer {
-            project: options.project,
+            project,
             file: options.confirm_file.or_else(confirm::default_file),
         };
         Server::with_human_confirmation(backend, profile, std::sync::Arc::new(confirmer))

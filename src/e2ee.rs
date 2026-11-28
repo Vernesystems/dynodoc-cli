@@ -1,7 +1,7 @@
-//! `engine-cli e2ee`: the reference client of encrypted projects (pre-release, not
+//! `dynodoc e2ee`: the reference client of encrypted projects (pre-release, not
 //! independently reviewed; decision 035). Every key stays on this device: the signing key file
-//! (plain or encrypted `dynodoc-key-v1`) also yields the device encryption key, epoch roots
-//! are opened from grants on each run and never written, and the service receives only
+//! (`dynodoc-key-v2`, or legacy `dynodoc-key-v1` / plain) also yields the device encryption key,
+//! epoch roots are opened from grants on each run and never written, and the service receives only
 //! signed records, HPKE grants and sealed objects.
 //!
 //! The membership log is verified by replaying it with the same rules the service runs
@@ -35,15 +35,18 @@ mod local_mcp;
 
 #[derive(Args)]
 pub struct Options {
-    /// API base URL ending with `/` (HTTPS; loopback HTTP only with --allow-loopback-http).
+    /// API base URL or remote.json path (HTTPS; loopback HTTP only with --allow-loopback-http).
+    #[arg(long, env = "DYNODOC_REMOTE")]
+    remote: Option<String>,
+    /// Private file holding an account bearer token (not required for offline `fingerprint`).
     #[arg(long)]
-    server: String,
-    /// Private file holding an account or device-session bearer token.
-    #[arg(long)]
-    token_file: PathBuf,
+    token_file: Option<PathBuf>,
     /// Enrolled Ed25519 signing key file of this device (plain or encrypted).
-    #[arg(long)]
+    #[arg(long, env = "DYNODOC_KEY")]
     key: PathBuf,
+    /// Custom path for local E2EE trust pins (defaults to `<key>.e2ee-pins.json`).
+    #[arg(long)]
+    pins_file: Option<PathBuf>,
     #[arg(long)]
     allow_loopback_http: bool,
     #[command(subcommand)]
@@ -54,20 +57,20 @@ pub struct Options {
 pub enum Action {
     /// Register this device's encryption key, bound to its enrolled signing key.
     Enroll {
-        /// The signing key's id (`engine-cli device` enrolment answer, or GET /devices).
+        /// The signing key's id (`dynodoc device` enrolment answer, or GET /devices).
         #[arg(long)]
         key_id: Uuid,
     },
-    /// Print this device's fingerprint (compare it with the member who adds you).
+    /// Offline: print this device's signing key, encryption key, and 60-digit fingerprint.
     Fingerprint,
     /// Mode, epoch, verified log head, members and devices.
     Status {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
     },
     /// Make a project encrypted: genesis, epoch 1 for the log's devices, then complete.
     Enable {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         /// Type the project name to accept that nobody can recover it without another device,
         /// member, recovery key or escrow.
@@ -78,31 +81,36 @@ pub enum Action {
         no_complete: bool,
     },
     /// Add a member's verified device to the log and grant it every epoch (history `full`).
+    /// When --signing-key / --encryption-key are omitted, looks up the member's registered device
+    /// in the project directory and displays its fingerprint for confirmation.
     AddMember {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         identity: Uuid,
         #[arg(long)]
         role: String,
         #[arg(long)]
-        signing_key: String,
+        signing_key: Option<String>,
         #[arg(long)]
-        encryption_key: String,
+        encryption_key: Option<String>,
         /// The 60 digits the member read to you out of band.
         #[arg(long)]
-        expect_fingerprint: String,
+        expect_fingerprint: Option<String>,
     },
     /// Remove a member and open the next epoch for everyone else, in one request.
     RemoveMember {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         identity: Uuid,
+        /// Skip interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
     },
     /// Open the next epoch without a membership change.
     Rotate {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long, default_value = "scheduled")]
         reason: String,
@@ -110,15 +118,15 @@ pub enum Action {
     /// Create a recovery key, register it and grant it every epoch. Written to a new private
     /// file; never printed and never sent.
     RecoveryCreate {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         out: PathBuf,
     },
-    /// Register the organisation's escrow recipient (from `engine-cli escrow create`) as an
+    /// Register the organisation's escrow recipient (from `dynodoc escrow create`) as an
     /// owner, and grant it every epoch this device holds; later epochs include it.
     EscrowSet {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         recipient_key: String,
@@ -127,7 +135,7 @@ pub enum Action {
     /// key in memory, its grants open, and every epoch is re-sealed to the member's new device
     /// (verified by fingerprint). Recorded as `escrow_recover` in the log, which members see.
     EscrowRecover {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long = "share", required = true)]
         shares: Vec<PathBuf>,
@@ -146,19 +154,19 @@ pub enum Action {
     },
     /// Use a recovery key: add this device with the recovery signer and grant it every epoch.
     RecoveryUse {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         recovery_key_file: PathBuf,
     },
     /// Verify the log, the epoch chain and that this device's grants open.
     Verify {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
     },
     /// Seal a document state (JSON) as a new sealed file, then stage and publish a commit.
     Put {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         state: PathBuf,
@@ -174,15 +182,23 @@ pub enum Action {
     /// Move a plaintext file into this encrypted project: seal its current state as a new
     /// file, decrypt it back and compare, then archive the original (migration M1).
     Migrate {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         /// The plaintext file.
         #[arg(long)]
         document: Uuid,
     },
+    /// Request two-person erasure of an archived plaintext original after migrating it to sealed storage.
+    RequestLegacyErasure {
+        #[arg(long, env = "DYNODOC_PROJECT")]
+        project: Uuid,
+        /// The archived plaintext document UUID.
+        #[arg(long)]
+        document: Uuid,
+    },
     /// Decrypt a published sealed file to a JSON state file (an explicit local export).
     Get {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         commit: String,
@@ -195,7 +211,7 @@ pub enum Action {
     /// `--key` is the agent's own key; the file must have been delegated to it by a person
     /// with `delegate`. The text is decrypted in memory on this device only.
     Mcp {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         commit: String,
@@ -209,11 +225,11 @@ pub enum Action {
     /// Delegate one file, read-only, to a local agent's key for a limited time. Asks for
     /// your typed consent on this terminal (design 8.3); never from an agent's input.
     Delegate {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
         #[arg(long)]
         document: Uuid,
-        /// The agent's X25519 public key (`engine-cli e2ee --key AGENT_KEY fingerprint`).
+        /// The agent's X25519 public key (`dynodoc e2ee --key AGENT_KEY fingerprint`).
         #[arg(long)]
         agent_key: String,
         #[arg(long, default_value_t = 1)]
@@ -316,7 +332,14 @@ impl Client {
             .or_default()
             .advance(log, &plain)
             .map_err(|e| anyhow!("{e}: the server may be presenting an altered history; do not share keys and tell the project owner"))?;
-        std::fs::write(&self.pins, serde_json::to_vec_pretty(&pins)?)?;
+        {
+            use std::io::Write;
+            let tmp = self.pins.with_extension("json.tmp");
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&serde_json::to_vec_pretty(&pins)?)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &self.pins)?;
+        }
         Ok(records)
     }
     /// Every epoch root this device holds, each checked against its record.
@@ -742,26 +765,40 @@ fn typed(prompt: &str) -> anyhow::Result<String> {
 }
 
 pub async fn run(options: Options) -> anyhow::Result<()> {
-    let base = engine_mcp::parse_base(&options.server, options.allow_loopback_http)
-        .map_err(|e| anyhow!("{e}"))?;
-    let token = String::from_utf8(
-        crate::signing::read_key_file(&options.token_file)
-            .context("cannot read the --token-file")?,
-    )?
-    .trim()
-    .to_owned();
     let keys =
         crate::signing::load_device_keys(&options.key, &crate::passphrase::Sources::current())?;
     if keys.legacy {
-        eprintln!("note: this key file derives its encryption key from the signing key; `dynodoc device upgrade-key` gives it a separate one (dynodoc-key-v2) without changing either key");
+        eprintln!("note: this key file derives its encryption key from the signing key; `dynodoc device protect` gives it a separate one (dynodoc-key-v2) without changing either key");
     }
     let sign = Ed25519KeyPair::from_seed_unchecked(keys.seed.as_bytes())
         .map_err(|_| anyhow!("invalid signing key"))?;
     let enc = keys.encryption;
+    if matches!(options.action, Action::Fingerprint) {
+        use ring::signature::KeyPair;
+        let signing = hex::encode(sign.public_key().as_ref());
+        let enc_pub = enc.public_hex();
+        let (hash, digits) = records::fingerprint(&signing, &enc_pub)?;
+        println!("signing key      {signing}\nencryption key   {enc_pub}\nfingerprint      {digits}\nqr payload       {hash}");
+        return Ok(());
+    }
+
+    let remote_raw = options
+        .remote
+        .as_deref()
+        .ok_or_else(|| anyhow!("provide --remote URL_OR_JSON (or DYNODOC_REMOTE)"))?;
+    let base = crate::config::resolve_remote_url(remote_raw, options.allow_loopback_http)?;
+    let token_path = options.token_file.as_deref().ok_or_else(|| {
+        anyhow!("this e2ee command needs an account bearer token via --token-file FILE")
+    })?;
+    let token = String::from_utf8(
+        crate::signing::read_key_file(token_path).context("cannot read the --token-file")?,
+    )?
+    .trim()
+    .to_owned();
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
-        .user_agent("dynodoc-cli/0.1 e2ee")
+        .user_agent("dynodoc-cli/0.2 e2ee")
         .build()?;
     let c = Client {
         http,
@@ -769,13 +806,12 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         token,
         sign,
         enc,
-        pins: options.key.with_extension("e2ee-pins.json"),
+        pins: options
+            .pins_file
+            .unwrap_or_else(|| options.key.with_extension("e2ee-pins.json")),
     };
     match options.action {
-        Action::Fingerprint => {
-            let (hash, digits) = records::fingerprint(&c.signing(), &c.enc.public_hex())?;
-            println!("signing key      {}\nencryption key   {}\nfingerprint      {digits}\nqr payload       {hash}", c.signing(), c.enc.public_hex());
-        }
+        Action::Fingerprint => unreachable!("handled offline above"),
         Action::Enroll { key_id } => {
             let caps = c.get("capabilities").await?;
             let authority: Uuid = serde_json::from_value(caps["installation"].clone())?;
@@ -819,6 +855,16 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             acknowledge_unrecoverable,
             no_complete,
         } => {
+            let ack = match acknowledge_unrecoverable {
+                Some(v) => Some(v),
+                None if no_complete => None,
+                None if std::io::stdin().is_terminal() => Some(typed(
+                    "Type the project name to accept that nobody can recover it without another device, member, recovery key, or escrow: ",
+                )?),
+                None => bail!(
+                    "pass --acknowledge-unrecoverable <PROJECT_NAME> (or --no-complete) before enabling encryption"
+                ),
+            };
             let identity = c.me().await?;
             let genesis = c.entry_by(&c.sign, project, &Log::new(project), "genesis", json!({"identity": identity, "signing_key": c.signing(), "encryption_key": c.enc.public_hex()}))?;
             c.post(
@@ -833,7 +879,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 let done = c.entry(project, &log, "migration_complete", json!({}))?;
                 c.post(
                     &format!("projects/{project}/e2ee/complete"),
-                    json!({"entry": done, "acknowledge_unrecoverable": acknowledge_unrecoverable}),
+                    json!({"entry": done, "acknowledge_unrecoverable": ack}),
                 )
                 .await?;
                 println!("This project is now an encrypted project (pre-release, not independently reviewed).");
@@ -847,12 +893,52 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             encryption_key,
             expect_fingerprint,
         } => {
+            let (signing_key, encryption_key) = match (signing_key, encryption_key) {
+                (Some(sk), Some(ek)) => (sk, ek),
+                (None, None) => {
+                    let dir = c.get(&format!("projects/{project}/e2ee/directory")).await?;
+                    let target = identity.to_string();
+                    let matches: Vec<(String, String)> = dir["devices"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|x| x["identity"].as_str() == Some(target.as_str()))
+                        .filter_map(|x| {
+                            Some((
+                                x["binding"]["signing_key"].as_str()?.to_owned(),
+                                x["encryption_key"].as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect();
+                    ensure!(
+                        !matches.is_empty(),
+                        "no enrolled device with an encryption key found in directory for identity {identity}"
+                    );
+                    ensure!(
+                        matches.len() == 1,
+                        "member {identity} has {} devices; pass --signing-key and --encryption-key explicitly",
+                        matches.len()
+                    );
+                    matches.into_iter().next().unwrap()
+                }
+                _ => bail!("pass both --signing-key and --encryption-key, or omit both to look up from directory"),
+            };
             let (_, digits) = records::fingerprint(&signing_key, &encryption_key)?;
             let norm = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
-            ensure!(
-                norm(&digits) == norm(&expect_fingerprint),
-                "fingerprint differs: {digits}; do not add this device until you have verified it"
-            );
+            match expect_fingerprint {
+                Some(expected) => ensure!(
+                    norm(&digits) == norm(&expected),
+                    "fingerprint differs: {digits}; do not add this device until you have verified it"
+                ),
+                None if std::io::stdin().is_terminal() => {
+                    eprintln!("Device fingerprint for {identity}:\n  {digits}");
+                    ensure!(
+                        typed("Type YES if these 60 digits match what the member read to you: ")? == "YES",
+                        "cancelled"
+                    );
+                }
+                None => bail!("pass --expect-fingerprint <60_DIGITS> (discovered fingerprint: {digits})"),
+            }
             let (_, log) = c.log(project).await?;
             let add = c.entry(project, &log, "member_add", json!({"identity": identity, "role": role, "devices": [{"signing_key": signing_key, "encryption_key": encryption_key}]}))?;
             c.post(&format!("projects/{project}/e2ee/log"), json!(add))
@@ -860,7 +946,24 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             let n = c.grant_all(project, &encryption_key, "device").await?;
             println!("Added; {n} epoch grant(s) made for the new device.");
         }
-        Action::RemoveMember { project, identity } => {
+        Action::RemoveMember {
+            project,
+            identity,
+            yes,
+        } => {
+            if !yes {
+                ensure!(
+                    std::io::stdin().is_terminal(),
+                    "pass --yes to confirm removing member {identity} from project {project}"
+                );
+                let reply = typed(&format!(
+                    "Remove member {identity} from project {project} and rotate epoch? [y/N]: "
+                ))?;
+                ensure!(
+                    matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes"),
+                    "cancelled"
+                );
+            }
             let (_, log) = c.log(project).await?;
             let removal = c.entry(
                 project,
@@ -1084,10 +1187,18 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             )
             .await?;
             println!(
-                "Verification report\n  original   {document} (archived, still plaintext on the server)\n  successor  {successor}\n  commit     {}\n  blocks     {} identical after decryption\nAsk for the original's erasure: POST /documents/{document}/e2ee/legacy-erasure, then another administrator confirms it.",
+                "Verification report\n  original   {document} (archived, still plaintext on the server)\n  successor  {successor}\n  commit     {}\n  blocks     {} identical after decryption\nAsk for the original's erasure: `dynodoc e2ee request-legacy-erasure --document {document}`, then another administrator confirms it.",
                 address.as_str(),
                 back.nodes.len()
             );
+        }
+        Action::RequestLegacyErasure { project, document } => {
+            c.post(
+                &format!("documents/{document}/e2ee/legacy-erasure"),
+                json!({}),
+            )
+            .await?;
+            println!("Requested erasure of archived plaintext original {document} in project {project}. Another administrator must confirm it.");
         }
         Action::Get {
             project,
@@ -1121,7 +1232,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 .iter()
                 .rev()
                 .find(|g| g.delegation.is_some() && g.scope == Scope::Document { document })
-                .ok_or_else(|| anyhow!("no delegation of this file to this agent key; ask a member to run `e2ee delegate`"))?;
+                .ok_or_else(|| anyhow!("no delegation of this file to this agent key; ask a member to run `dynodoc e2ee delegate`"))?;
             // The delegator must be an active member device in the verified log.
             ensure!(
                 log.signer(&g.created_by_key).is_some(),
@@ -1231,7 +1342,10 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 json!({"grants": [g]}),
             )
             .await?;
-            println!("Delegated read access to {document} until {expires} (ms since 1970).");
+            let until = chrono::DateTime::from_timestamp_millis(expires)
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| expires.to_string());
+            println!("Delegated read access to {document} until {until}.");
         }
     }
     Ok(())
@@ -1265,4 +1379,85 @@ async fn fetch(
         out.insert(address, bytes);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Router};
+    use clap::Parser;
+    use ring::rand::SystemRandom;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        opts: Options,
+    }
+
+    #[tokio::test]
+    async fn offline_fingerprint_runs_without_remote_or_token_file() {
+        let dir = std::env::temp_dir().join(format!("dynodoc-e2ee-fp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("device.der");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        crate::private_file::write_new(&key_path, pkcs8.as_ref()).unwrap();
+
+        let parsed =
+            TestCli::try_parse_from(["e2ee", "--key", key_path.to_str().unwrap(), "fingerprint"])
+                .expect("fingerprint should not require --remote or --token-file");
+        run(parsed.opts).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enable_without_acknowledgement_refuses_before_calling_begin() {
+        let dir = std::env::temp_dir().join(format!("dynodoc-e2ee-en-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("device.der");
+        let token_path = dir.join("token");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        crate::private_file::write_new(&key_path, pkcs8.as_ref()).unwrap();
+        crate::private_file::write_new(&token_path, b"v4.local.TEST").unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().route(
+            "/projects/{id}/e2ee/begin",
+            post(move || {
+                let hits_srv = hits_srv.clone();
+                async move {
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    "{}"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let project = Uuid::new_v4();
+        let parsed = TestCli::try_parse_from([
+            "e2ee",
+            "--remote",
+            &url,
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--allow-loopback-http",
+            "enable",
+            "--project",
+            &project.to_string(),
+        ])
+        .unwrap();
+        let err = run(parsed.opts).await.unwrap_err();
+        assert!(err.to_string().contains("--acknowledge-unrecoverable"));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

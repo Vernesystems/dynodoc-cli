@@ -34,21 +34,18 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Args, Debug, Clone)]
 pub struct Options {
-    /// API server URL (e.g. `https://api.dynodoc.com` or `http://127.0.0.1:5548`).
-    #[arg(long)]
-    pub url: Option<String>,
-    /// Path to remote configuration JSON file (with url field).
-    #[arg(long, conflicts_with = "url")]
-    pub remote: Option<PathBuf>,
+    /// API server base URL or remote.json path (HTTPS; loopback HTTP requires --allow-loopback-http).
+    #[arg(long, env = "DYNODOC_REMOTE")]
+    pub remote: String,
     /// Private file containing the account access token.
-    #[arg(long, value_name = "PATH", conflicts_with = "token")]
+    #[arg(long, value_name = "PATH", conflicts_with = "token_stdin")]
     pub token_file: Option<PathBuf>,
-    /// Account access token string (never pass credentials in shared shells).
-    #[arg(long, value_name = "TOKEN", conflicts_with = "token_file")]
-    pub token: Option<String>,
+    /// Read the account access token from standard input (piped).
+    #[arg(long, conflicts_with = "token_file")]
+    pub token_stdin: bool,
     /// Device key file: rejected explicitly because export token endpoints require account authentication.
-    #[arg(long, value_name = "PATH")]
-    pub device_key: Option<PathBuf>,
+    #[arg(long, env = "DYNODOC_KEY", value_name = "PATH")]
+    pub key: Option<PathBuf>,
     /// Synthetic local tests only. HTTPS is required for non-loopback addresses.
     #[arg(long)]
     pub allow_loopback_http: bool,
@@ -81,9 +78,6 @@ pub enum Action {
         document: Uuid,
         /// Export ID (UUID).
         export_id: Uuid,
-        /// Format output as JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Resolve export tokens and/or legacy block IDs to stable node targets.
     Resolve {
@@ -101,9 +95,6 @@ pub enum Action {
         /// Legacy node ID to resolve directly (repeatable), preserving spelling.
         #[arg(long = "legacy-id", value_name = "ID")]
         legacy_ids: Vec<String>,
-        /// Format output as JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Revoke an export, permanently preventing further token resolution.
     Revoke {
@@ -111,9 +102,9 @@ pub enum Action {
         document: Uuid,
         /// Explicit export ID (UUID) to revoke.
         export_id: Uuid,
-        /// Format output as JSON.
+        /// Confirm permanent revocation without interactive prompt.
         #[arg(long)]
-        json: bool,
+        yes: bool,
     },
 }
 
@@ -206,17 +197,27 @@ impl Client {
                 .body(encoded);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|_| anyhow!("remote request failed or timed out at {path}"))?;
+        let response = req.send().await.map_err(|err| {
+            let reason = if err.is_timeout() {
+                "request timed out"
+            } else if err.is_connect() {
+                "DNS/connect or TLS error reaching remote"
+            } else {
+                "remote request failed"
+            };
+            anyhow!("{reason} at {path}")
+        })?;
 
         let status = response.status();
-        ensure!(
-            status.is_success(),
-            "remote HTTP {} at {path}; no response body logged",
-            status.as_u16()
-        );
+        if !status.is_success() {
+            let body_bytes = response.bytes().await.unwrap_or_default();
+            let detail = summarize_error_body(&body_bytes[..body_bytes.len().min(1024)]);
+            if detail.is_empty() {
+                anyhow::bail!("remote HTTP {} at {path}", status.as_u16());
+            } else {
+                anyhow::bail!("remote HTTP {} at {path}: {detail}", status.as_u16());
+            }
+        }
 
         let bytes = response
             .bytes()
@@ -232,42 +233,54 @@ impl Client {
     }
 }
 
+fn summarize_error_body(bytes: &[u8]) -> String {
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(200)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
+        let code = map.get("code").and_then(|v| v.as_str()).map(sanitize);
+        let msg = map
+            .get("error")
+            .and_then(|v| v.as_str())
+            .or_else(|| map.get("message").and_then(|v| v.as_str()))
+            .map(sanitize);
+        return match (code, msg) {
+            (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() => format!("{c}: {m}"),
+            (Some(c), _) if !c.is_empty() => c,
+            (_, Some(m)) if !m.is_empty() => m,
+            _ => String::new(),
+        };
+    }
+    String::new()
+}
+
 fn read_bounded(path: &Path, cap: usize) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    std::fs::File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
         .take(cap as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= cap, "input file exceeds byte limit");
+    ensure!(
+        bytes.len() <= cap,
+        "input file {} exceeds byte limit",
+        path.display()
+    );
     Ok(bytes)
 }
 
 fn resolve_api_url(options: &Options) -> anyhow::Result<String> {
-    if let Some(ref url) = options.url {
-        let mut u = url.clone();
-        if !u.ends_with('/') {
-            u.push('/');
-        }
-        return Ok(u);
-    }
-    if let Some(ref remote_path) = options.remote {
-        let bytes = read_bounded(remote_path, 8192)?;
-        let val: Value = serde_json::from_slice(&bytes)?;
-        let mut u = val
-            .get("url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("remote file missing 'url' field"))?
-            .to_string();
-        if !u.ends_with('/') {
-            u.push('/');
-        }
-        return Ok(u);
-    }
-    anyhow::bail!("provide API URL via --url or --remote (or DYNODOC_API_URL environment variable)")
+    crate::config::resolve_remote_url(&options.remote, options.allow_loopback_http)
+        .map(|u| u.to_string())
 }
 
 fn resolve_account_token(options: &Options) -> anyhow::Result<String> {
     ensure!(
-        options.device_key.is_none(),
+        options.key.is_none(),
         "export token endpoints require account authentication; device-only credentials are not accepted"
     );
     if let Some(ref path) = options.token_file {
@@ -275,13 +288,27 @@ fn resolve_account_token(options: &Options) -> anyhow::Result<String> {
         let s = String::from_utf8(bytes).context("token file must contain valid UTF-8")?;
         return Ok(s.trim().to_owned());
     }
-    if let Some(ref token) = options.token {
-        return Ok(token.trim().to_owned());
+    if options.token_stdin {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(16385)
+            .read_to_end(&mut bytes)
+            .context("reading token from stdin")?;
+        ensure!(bytes.len() <= 16384, "stdin token exceeds byte limit");
+        let s = String::from_utf8(bytes).context("stdin token must contain valid UTF-8")?;
+        let trimmed = s.trim();
+        ensure!(!trimmed.is_empty(), "empty token on stdin");
+        return Ok(trimmed.to_owned());
     }
-    anyhow::bail!("provide account credential via --token-file or --token")
+    anyhow::bail!("provide account credential via --token-file FILE or --token-stdin")
 }
 
+#[cfg(test)]
 pub async fn run(options: Options) -> anyhow::Result<()> {
+    run_with_options(options, true).await
+}
+
+pub async fn run_with_options(options: Options, json_output: bool) -> anyhow::Result<()> {
     let url = resolve_api_url(&options)?;
     let token = resolve_account_token(&options)?;
     let client = Client::new(&url, &token, options.allow_loopback_http)?;
@@ -307,15 +334,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         Action::Status {
             document,
             export_id,
-            json,
-        } => status(&client, document, export_id, json).await,
+        } => status(&client, document, export_id, json_output).await,
         Action::Resolve {
             document,
             carrier,
             export_id,
             tokens,
             legacy_ids,
-            json,
         } => {
             resolve(
                 &client,
@@ -324,15 +349,33 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 export_id,
                 tokens,
                 legacy_ids,
-                json,
+                json_output,
             )
             .await
         }
         Action::Revoke {
             document,
             export_id,
-            json,
-        } => revoke(&client, document, export_id, json).await,
+            yes,
+        } => {
+            if !yes {
+                use std::io::{BufRead, IsTerminal, Write};
+                ensure!(
+                    std::io::stdin().is_terminal(),
+                    "refusing to permanently revoke export {export_id} without --yes"
+                );
+                eprint!("Revoke export {export_id} on document {document}? [y/N]: ");
+                let _ = std::io::stderr().flush();
+                let mut answer = String::new();
+                std::io::stdin().lock().read_line(&mut answer)?;
+                let trimmed = answer.trim();
+                ensure!(
+                    trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"),
+                    "revocation cancelled by user"
+                );
+            }
+            revoke(&client, document, export_id, json_output).await
+        }
     }
 }
 

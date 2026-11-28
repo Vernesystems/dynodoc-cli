@@ -130,11 +130,15 @@ pub(super) async fn fetch(
     client: &Client,
     candidate: &Address,
 ) -> anyhow::Result<usize> {
+    use std::io::{IsTerminal, Write};
+    let show_progress =
+        std::io::stderr().is_terminal() && std::env::var_os("DYNODOC_QUIET").is_none();
     let mut stack = vec![(candidate.clone(), false)];
     let mut visited = BTreeSet::new();
     let mut waiting = BTreeMap::<Address, SignedCommit>::new();
     let mut bytes = 0;
     let mut count = 0;
+    let mut last_tick = std::time::Instant::now();
     while let Some((address, exit)) = stack.pop() {
         if exit {
             let signed = waiting
@@ -146,6 +150,11 @@ pub(super) async fn fetch(
             }
             repo.import_commit(&signed).await?;
             count += 1;
+            if show_progress && last_tick.elapsed() >= std::time::Duration::from_millis(200) {
+                let _ = write!(std::io::stderr(), "\rFetched {count} commit(s)...");
+                let _ = std::io::stderr().flush();
+                last_tick = std::time::Instant::now();
+            }
             continue;
         }
         if !visited.insert(address.clone()) {
@@ -181,6 +190,9 @@ pub(super) async fn fetch(
         }
         waiting.insert(address, signed);
     }
+    if show_progress && count > 0 {
+        let _ = writeln!(std::io::stderr(), "\rFetched {count} commit(s).        ");
+    }
     Ok(count)
 }
 
@@ -189,6 +201,7 @@ pub(super) async fn upload(
     client: &Client,
     signed: &SignedCommit,
 ) -> anyhow::Result<()> {
+    use std::io::{IsTerminal, Write};
     // Publication dependencies are now visible (topological push order). Reuse
     // their bytes only through an explicit authorized published-root acknowledgement.
     let mut dependencies = Vec::new();
@@ -292,6 +305,10 @@ pub(super) async fn upload(
             }
         }
         // Pack by both count and decoded size; never load the full file into a transfer buffer.
+        let total_missing = missing.len();
+        let show_progress = std::io::stderr().is_terminal() && total_missing > 1;
+        let mut uploaded = 0usize;
+        let mut last_tick = std::time::Instant::now();
         let mut batch = Vec::new();
         let mut bytes = 0;
         for address in missing {
@@ -308,8 +325,17 @@ pub(super) async fn upload(
                         json!({"document":file.document,"objects":batch}),
                     )
                     .await?;
+                uploaded += batch.len();
                 batch.clear();
                 bytes = 0;
+                if show_progress && last_tick.elapsed() >= std::time::Duration::from_millis(200) {
+                    let _ = write!(
+                        std::io::stderr(),
+                        "\rUploading objects: {uploaded}/{total_missing}..."
+                    );
+                    let _ = std::io::stderr().flush();
+                    last_tick = std::time::Instant::now();
+                }
             }
             bytes += object.bytes.len();
             batch.push(json!({"address":object.key.address,"bytes":STANDARD.encode(object.bytes)}));
@@ -321,6 +347,13 @@ pub(super) async fn upload(
                     json!({"document":file.document,"objects":batch}),
                 )
                 .await?;
+            uploaded += batch.len();
+        }
+        if show_progress && uploaded > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "\rUploaded {uploaded}/{total_missing} object(s).        "
+            );
         }
     }
     Ok(())
