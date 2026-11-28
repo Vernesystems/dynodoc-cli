@@ -1,0 +1,22 @@
+version: "3"
+tasks:
+  build:
+    desc: Build the dynodoc binary
+    cmds: ["cargo build --locked"]
+  test:
+    desc: Run all unit and integration tests (no Docker or PostgreSQL required)
+    cmds: ["cargo test --locked"]
+  lint:
+    desc: Check formatting and Clippy lints
+    cmds:
+      - cargo fmt --all -- --check
+      - cargo clippy --locked --all-targets -- -D warnings
+  docs:
+    desc: Build rustdoc with warnings denied
+    cmds: ["RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps"]
+  install:
+    desc: Install dynodoc into Cargo's bin directory
+    cmds: ["cargo install --locked --path ."]
+  run:
+    desc: "Run dynodoc directly (usage: task run -- <args>)"
+    cmds: ["cargo run --locked -- {{.CLI_ARGS}}"]

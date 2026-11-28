@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "dynodoc": {
+      "command": "dynodoc",
+      "args": [
+        "mcp",
+        "--remote",
+        "${DYNODOC_REMOTE}",
+        "--project",
+        "${DYNODOC_PROJECT}",
+        "--device-key",
+        "${DYNODOC_KEY}"
+      ],
+      "env": {
+        "DYNODOC_WRITE": "${DYNODOC_WRITE:-off}"
+      }
+    }
+  }
+}

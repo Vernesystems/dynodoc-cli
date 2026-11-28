@@ -1,0 +1,7 @@
+Dynodoc CLI
+Copyright 2026 Verne Ltd.
+
+Extracted from https://github.com/Vernesystems/dynodoc-engine under the MIT License.
+The core libraries (`engine-shared`, `engine-core`, `engine-agent`, `engine-mcp`)
+remain maintained in https://github.com/Vernesystems/dynodoc-engine.
+Third-party dependencies retain their respective licenses.

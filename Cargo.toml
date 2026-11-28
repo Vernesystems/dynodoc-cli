@@ -1,0 +1,60 @@
+[package]
+name = "dynodoc-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT"
+repository = "https://github.com/Vernesystems/dynodoc-cli"
+authors = ["Verne Ltd."]
+description = "Command-line client and MCP server for Dynodoc local and synced document repositories."
+
+[[bin]]
+name = "dynodoc"
+path = "src/main.rs"
+
+[dependencies]
+engine-shared = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
+engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
+engine-agent = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
+engine-mcp = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
+
+anyhow = "1"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+cryptoki = "0.12"
+hex = "0.4"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "uuid", "chrono", "json"] }
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+axum = "0.8"
+
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.dynodoc-cli]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

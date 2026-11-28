@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            runner: ubuntu-latest
+            lint: true
+          - name: Linux aarch64
+            runner: ubuntu-24.04-arm
+            lint: false
+          - name: macOS aarch64
+            runner: macos-latest
+            lint: false
+          - name: Windows x86-64
+            runner: windows-latest
+            lint: true
+    steps:
+      - name: Check out with Windows line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain (pinned via rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        if: matrix.lint
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: matrix.lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Verify zero server/API dependencies
+        run: |
+          for pkg in engine-api utoipa pasetors; do
+            if cargo tree --locked -i "$pkg" >/dev/null 2>&1; then
+              echo "ERROR: unexpected dependency on $pkg"
+              cargo tree --locked -i "$pkg"
+              exit 1
+            fi
+          done
+      - name: Test
+        run: cargo test --locked --no-fail-fast
+      - name: Documentation
+        if: matrix.lint && runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps
+      - name: Smoke check CLI
+        run: |
+          cargo run --locked -- --version
+          cargo run --locked -- repo --help > /dev/null
+          cargo run --locked -- mcp --help > /dev/null
