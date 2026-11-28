@@ -13,10 +13,10 @@ name = "dynodoc"
 path = "src/main.rs"
 
 [dependencies]
-engine-shared = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
-engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
-engine-agent = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
-engine-mcp = { git = "https://github.com/Vernesystems/dynodoc-engine", rev = "83a4cb80063df4405d8c23bb4d1ebce0011e580a" }
+engine-shared = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.1.0" }
+engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.1.0" }
+engine-agent = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.1.0" }
+engine-mcp = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.1.0" }
 
 anyhow = "1"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
