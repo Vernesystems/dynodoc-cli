@@ -35,19 +35,24 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Args, Debug, Clone)]
 pub struct Options {
     /// API server base URL or remote.json path (HTTPS; loopback HTTP requires --allow-loopback-http).
-    #[arg(long, env = "DYNODOC_REMOTE")]
-    pub remote: String,
+    #[arg(long, global = true, env = "DYNODOC_REMOTE")]
+    pub remote: Option<String>,
     /// Private file containing the account access token.
-    #[arg(long, value_name = "PATH", conflicts_with = "token_stdin")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        conflicts_with = "token_stdin"
+    )]
     pub token_file: Option<PathBuf>,
     /// Read the account access token from standard input (piped).
-    #[arg(long, conflicts_with = "token_file")]
+    #[arg(long, global = true, conflicts_with = "token_file")]
     pub token_stdin: bool,
     /// Device key file: rejected explicitly because export token endpoints require account authentication.
-    #[arg(long, env = "DYNODOC_KEY", value_name = "PATH")]
+    #[arg(long, global = true, env = "DYNODOC_KEY", value_name = "PATH")]
     pub key: Option<PathBuf>,
     /// Synthetic local tests only. HTTPS is required for non-loopback addresses.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub allow_loopback_http: bool,
     #[command(subcommand)]
     pub action: Action,
@@ -274,8 +279,14 @@ fn read_bounded(path: &Path, cap: usize) -> anyhow::Result<Vec<u8>> {
 }
 
 fn resolve_api_url(options: &Options) -> anyhow::Result<String> {
-    crate::config::resolve_remote_url(&options.remote, options.allow_loopback_http)
-        .map(|u| u.to_string())
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    let raw = options
+        .remote
+        .as_deref()
+        .or(cfg.remote.as_deref())
+        .ok_or_else(|| anyhow!("--remote (or DYNODOC_REMOTE / config remote) is required"))?;
+    crate::config::resolve_remote_url(raw, options.allow_loopback_http).map(|u| u.to_string())
 }
 
 fn resolve_account_token(options: &Options) -> anyhow::Result<String> {

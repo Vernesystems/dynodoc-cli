@@ -13,18 +13,19 @@ Server/database operator commands (`migrate`, `grant-runtime`, `auth`, `kms`, `v
 ## Quickstart
 
 ```sh
-# 1. Generate an encrypted signing key (protected by passphrase or --keystore)
-dynodoc device keygen --out ~/.config/dynodoc/keys/device.key
+# 1. Connect your CLI to a Dynodoc server (1-click browser sign-in + device key setup)
+dynodoc login https://app.dynodoc.online
 
-# 2. Initialize a local repository (.dynodoc/repo.sqlite)
-dynodoc repo init
+# 2. Initialize a local repository (.dynodoc/repo.sqlite) and check status
+dynodoc init
+dynodoc status
 
 # 3. View local history
-dynodoc repo log
+dynodoc log
 
-# 4. Plan and push synced history to a remote Dynodoc server
-dynodoc sync plan main --remote remote.json --key ~/.config/dynodoc/keys/device.key --out plan.json
-dynodoc sync push --plan plan.json
+# 4. Preview and push synced history to your connected server
+dynodoc push --dry-run
+dynodoc push
 
 # 5. Configure and verify your AI assistant MCP connection
 dynodoc mcp setup claude-code
@@ -33,17 +34,37 @@ dynodoc mcp doctor
 
 ## Commands
 
+### Everyday Version Control
 | Command | Purpose |
 | --- | --- |
-| `dynodoc repo` | Durable local SQLite history, branches, merges, `archive`, `horizon`, `gc`, and `plumbing` |
-| `dynodoc sync` | Selected-history `plan`, `push`, `fetch`, `pull`, `compare`, `log`, and `release` against a server |
-| `dynodoc mcp` | MCP server over stdio (7 read tools by default; 10 with `--write`), plus `setup` and `doctor` |
-| `dynodoc device` | Encrypted Ed25519 signing keys (`dynodoc-key-v2`), `protect`, `rotate`, OS keystore & PKCS#11 |
-| `dynodoc e2ee` / `escrow` | Encrypted project keys, members, epochs, recovery, and offline Shamir escrow |
-| `dynodoc receipt` | Local client trust journal and signed ref-receipt verification |
+| `dynodoc init` | Initialize or verify the local repository (`.dynodoc/repo.sqlite`) |
+| `dynodoc status` | Show local repository, current branch/head, pinned remote, and device key |
+| `dynodoc log` | View first-parent commit history |
+| `dynodoc show <commit>` | Inspect a verified signed commit |
+| `dynodoc diff <from> <to>` | Compare two revisions (or against an offline `.dynoarc` archive) |
+| `dynodoc commit <manifest>` | Sign and store a commit |
+| `dynodoc branch [name]` | List local branches, or inspect a single branch head |
+| `dynodoc merge <left> <right>` | Merge two commits or branches (`-m "..."`) |
+
+### Connecting, Syncing & Setup
+| Command | Purpose |
+| --- | --- |
+| `dynodoc login <url>` | 1-click browser sign-in (pins server authority, creates & enrolls device key) |
+| `dynodoc remote` | Manage pinned remote servers (`add`, `show`, `remove`) |
+| `dynodoc fetch` / `pull` / `push` | Transfer signed history (`push --dry-run` previews without changing remote) |
+| `dynodoc config` | View or update settings (`show`, `set`, `unset` on local or `--global` config) |
+| `dynodoc device` | Manage encrypted Ed25519 signing keys (`keygen`, `public-key`, `protect`, `rotate`) |
+| `dynodoc mcp` | MCP server over stdio (7 read tools by default; 10 with `--write`), `setup`, `doctor` |
+
+### Advanced & Offline Verification
+| Command | Purpose |
+| --- | --- |
+| `dynodoc repo` | Storage maintenance, `compact`, `archive`, `horizon`, `gc`, `relocate`, `plumbing` |
+| `dynodoc sync` | Advanced selected-history `plan`, `tracking`, `compare`, `horizons`, `monitor`, `release` |
+| `dynodoc e2ee` | Encrypted projects: keys, members, epochs, `escrow` (`create`, `verify`, `set`, `recover`) |
+| `dynodoc verify` | Offline verification (`archive`, `state-export`, `attestation`, `anchor`, `bundle`) |
+| `dynodoc receipt` | Local client trust journal, signed ref-receipts, and checkpoint exchange |
 | `dynodoc export-token` | Mint, inspect, resolve, and revoke per-export node identity tokens |
-| `dynodoc verify` | Offline verification of `.dynoarc` archives, state exports (`.dynoattest`), and transparency bundles |
-| `dynodoc transparency` | Offline transparency bundle verification and checkpoint journal exchange |
 
 Defaults resolve in order: **CLI flag > `DYNODOC_*` env var > `.dynodoc/config.toml` > `~/.config/dynodoc/config.toml` > built-in defaults** (`DYNODOC_REPO`, `DYNODOC_PROJECT`, `DYNODOC_REMOTE`, `DYNODOC_JOURNAL`, `DYNODOC_BRANCH`, `DYNODOC_KEY`, `DYNODOC_KEY_PASSPHRASE_FILE`).
 

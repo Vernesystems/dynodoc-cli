@@ -4,8 +4,133 @@
 //! > user `~/.config/dynodoc/config.toml` > built-in defaults (`.dynodoc/repo.sqlite`,
 //! > `.dynodoc/receipts.sqlite`, branch `main`).
 use anyhow::{anyhow, Context as _};
+use clap::Subcommand;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+#[derive(Subcommand)]
+pub enum ConfigAction {
+    /// Show resolved configuration and where each setting came from.
+    Show,
+    /// Save a configuration setting (`repo`, `project`, `remote`, `journal`, `branch`, `key`).
+    Set {
+        /// Setting name (`repo`, `project`, `remote`, `journal`, `branch`, `key`).
+        key: String,
+        /// Setting value.
+        value: String,
+        /// Write to user-global config (`~/.config/dynodoc/config.toml`) instead of `.dynodoc/config.toml`.
+        #[arg(long)]
+        global: bool,
+    },
+    /// Remove a configuration setting.
+    Unset {
+        /// Setting name (`repo`, `project`, `remote`, `journal`, `branch`, `key`).
+        key: String,
+        /// Remove from user-global config (`~/.config/dynodoc/config.toml`) instead of `.dynodoc/config.toml`.
+        #[arg(long)]
+        global: bool,
+    },
+}
+
+const VALID_KEYS: [&str; 6] = ["repo", "project", "remote", "journal", "branch", "key"];
+
+pub fn run(action: ConfigAction, json_output: bool) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    match action {
+        ConfigAction::Show => {
+            let cfg = Config::load_for(&cwd)?;
+            let local_path = find_local_config(&cwd);
+            let global_path = user_config_path();
+            if json_output {
+                let out = serde_json::json!({
+                    "repo": cfg.repo,
+                    "project": cfg.project,
+                    "remote": cfg.remote,
+                    "journal": cfg.journal,
+                    "branch": cfg.branch,
+                    "key": cfg.key,
+                    "local_config": local_path,
+                    "global_config": global_path,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "repo:    {}",
+                    cfg.repo.as_deref().map_or_else(
+                        || "(auto-discover .dynodoc/repo.sqlite)".into(),
+                        |p| p.display().to_string()
+                    )
+                );
+                println!(
+                    "project: {}",
+                    cfg.project
+                        .map_or_else(|| "(from repo or --project)".into(), |p| p.to_string())
+                );
+                println!(
+                    "remote:  {}",
+                    cfg.remote
+                        .as_deref()
+                        .unwrap_or("(not set — run `dynodoc login <URL>`)")
+                );
+                println!(
+                    "journal: {}",
+                    cfg.journal.as_deref().map_or_else(
+                        || "(auto-discover receipts.sqlite)".into(),
+                        |p| p.display().to_string()
+                    )
+                );
+                println!(
+                    "branch:  {}",
+                    cfg.branch.as_deref().unwrap_or("main (default)")
+                );
+                println!(
+                    "key:     {}",
+                    cfg.key.as_deref().map_or_else(
+                        || "(default ~/.config/dynodoc/keys/device.key)".into(),
+                        |p| p.display().to_string()
+                    )
+                );
+                if let Some(p) = local_path {
+                    println!("local:   {}", p.display());
+                }
+                if let Some(p) = global_path.filter(|p| p.is_file()) {
+                    println!("global:  {}", p.display());
+                }
+            }
+        }
+        ConfigAction::Set { key, value, global } => {
+            let path = set_key_for(&cwd, global, &key, &value)?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "file": path,
+                        "key": key,
+                        "value": value,
+                    }))?
+                );
+            } else {
+                println!("Saved `{key}` to {}", path.display());
+            }
+        }
+        ConfigAction::Unset { key, global } => {
+            let path = unset_key_for(&cwd, global, &key)?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "file": path,
+                        "unset": key,
+                    }))?
+                );
+            } else {
+                println!("Removed `{key}` from {}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -30,6 +155,23 @@ impl Config {
             out.merge_file(&local_cfg)?;
         }
         Ok(out)
+    }
+
+    /// Resolve a signing key path from explicit flag/env, config, or the default device key if present.
+    pub fn resolve_key(&self, explicit: Option<PathBuf>) -> Option<PathBuf> {
+        if let Some(p) = explicit {
+            return Some(p);
+        }
+        if let Ok(env_key) = std::env::var("DYNODOC_KEY") {
+            let trimmed = env_key.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(p) = &self.key {
+            return Some(p.clone());
+        }
+        default_device_key_path().ok().filter(|p| p.is_file())
     }
 
     fn merge_file(&mut self, path: &Path) -> anyhow::Result<()> {
@@ -82,8 +224,103 @@ impl Config {
     }
 }
 
-fn user_config_path() -> Option<PathBuf> {
+pub fn target_config_path(start_dir: &Path, global: bool) -> anyhow::Result<PathBuf> {
+    if global {
+        user_config_path().ok_or_else(|| {
+            anyhow!("cannot determine user config directory; set HOME or XDG_CONFIG_HOME")
+        })
+    } else if let Some(existing) = find_local_config(start_dir) {
+        Ok(existing)
+    } else if let Some(dot) = find_local_dot_dir(start_dir) {
+        Ok(dot.join("config.toml"))
+    } else {
+        Ok(start_dir.join(".dynodoc").join("config.toml"))
+    }
+}
+
+pub fn set_key_for(
+    start_dir: &Path,
+    global: bool,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        VALID_KEYS.contains(&key),
+        "unknown config key `{key}` (expected one of: {})",
+        VALID_KEYS.join(", ")
+    );
+    if key == "project" {
+        Uuid::parse_str(value).context("`project` must be a valid UUID")?;
+    }
+    let path = target_config_path(start_dir, global)?;
+    let mut entries = read_raw_entries(&path)?;
+    entries.insert(key.to_owned(), value.to_owned());
+    write_raw_entries(&path, &entries)?;
+    Ok(path)
+}
+
+pub fn unset_key_for(start_dir: &Path, global: bool, key: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        VALID_KEYS.contains(&key),
+        "unknown config key `{key}` (expected one of: {})",
+        VALID_KEYS.join(", ")
+    );
+    let path = target_config_path(start_dir, global)?;
+    let mut entries = read_raw_entries(&path)?;
+    entries.remove(key);
+    write_raw_entries(&path, &entries)?;
+    Ok(path)
+}
+
+fn read_raw_entries(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    if !path.is_file() {
+        return Ok(out);
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading config file {}", path.display()))?;
+    for (idx, line) in raw.lines().enumerate() {
+        let line = strip_comment(line).trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            anyhow::bail!("{}:{}: expected `key = \"value\"`", path.display(), idx + 1);
+        };
+        let key = key.trim().to_owned();
+        let val = parse_toml_string(val.trim())?;
+        out.insert(key, val);
+    }
+    Ok(out)
+}
+
+fn write_raw_entries(path: &Path, entries: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating config directory {}", parent.display()))?;
+    }
+    let mut text = String::new();
+    for (k, v) in entries {
+        let escaped = v
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t");
+        text.push_str(&format!("{k} = \"{escaped}\"\n"));
+    }
+    std::fs::write(path, text)
+        .with_context(|| format!("writing config file {}", path.display()))?;
+    Ok(())
+}
+
+pub fn user_config_path() -> Option<PathBuf> {
     user_config_dir().map(|d| d.join("config.toml"))
+}
+
+pub fn default_remote_path() -> anyhow::Result<PathBuf> {
+    let dir = user_config_dir()
+        .ok_or_else(|| anyhow!("cannot determine user config directory; pass --out PATH"))?;
+    Ok(dir.join("remote.json"))
 }
 
 pub fn default_device_key_path() -> anyhow::Result<PathBuf> {
@@ -93,7 +330,7 @@ pub fn default_device_key_path() -> anyhow::Result<PathBuf> {
     Ok(dir.join("keys").join("device.key"))
 }
 
-fn user_config_dir() -> Option<PathBuf> {
+pub fn user_config_dir() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             return Some(PathBuf::from(xdg).join("dynodoc"));
@@ -108,7 +345,22 @@ fn user_config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("dynodoc"))
 }
 
-fn find_local_config(start: &Path) -> Option<PathBuf> {
+fn find_local_dot_dir(start: &Path) -> Option<PathBuf> {
+    let abs = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(start)
+    };
+    for dir in abs.ancestors() {
+        let dot = dir.join(".dynodoc");
+        if dot.is_dir() {
+            return Some(dot);
+        }
+    }
+    None
+}
+
+pub fn find_local_config(start: &Path) -> Option<PathBuf> {
     let abs = if start.is_absolute() {
         start.to_path_buf()
     } else {
@@ -212,6 +464,22 @@ mod tests {
         assert_eq!(cfg.branch.as_deref(), Some("draft"));
         assert_eq!(cfg.repo.as_deref(), Some(dot.join("repo.sqlite").as_path()));
         assert_eq!(cfg.key.as_deref(), Some(dot.join("keys/dev.key").as_path()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_and_unset_config_keys_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("dynodoc-cfg-rw-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = Uuid::new_v4();
+        set_key_for(&dir, false, "project", &pid.to_string()).unwrap();
+        set_key_for(&dir, false, "branch", "review").unwrap();
+        let cfg = Config::load_for(&dir).unwrap();
+        assert_eq!(cfg.project, Some(pid));
+        assert_eq!(cfg.branch.as_deref(), Some("review"));
+        unset_key_for(&dir, false, "branch").unwrap();
+        let cfg2 = Config::load_for(&dir).unwrap();
+        assert_eq!(cfg2.branch, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -36,21 +36,71 @@ mod local_mcp;
 #[derive(Args)]
 pub struct Options {
     /// API base URL or remote.json path (HTTPS; loopback HTTP only with --allow-loopback-http).
-    #[arg(long, env = "DYNODOC_REMOTE")]
+    #[arg(long, global = true, env = "DYNODOC_REMOTE")]
     remote: Option<String>,
     /// Private file holding an account bearer token (not required for offline `fingerprint`).
-    #[arg(long)]
+    #[arg(long, global = true)]
     token_file: Option<PathBuf>,
-    /// Enrolled Ed25519 signing key file of this device (plain or encrypted).
-    #[arg(long, env = "DYNODOC_KEY")]
-    key: PathBuf,
+    /// Enrolled Ed25519 signing key file of this device (defaults to config / `~/.config/dynodoc/keys/device.key`).
+    #[arg(long, global = true, env = "DYNODOC_KEY")]
+    key: Option<PathBuf>,
     /// Custom path for local E2EE trust pins (defaults to `<key>.e2ee-pins.json`).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pins_file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     allow_loopback_http: bool,
     #[command(subcommand)]
     action: Action,
+}
+
+#[derive(Subcommand)]
+pub enum EscrowSubAction {
+    /// Offline: create an escrow key and split it into custodian shares.
+    Create {
+        /// Shares needed to recover (2 to the number of shares).
+        #[arg(long)]
+        threshold: u8,
+        /// Shares to make, one per custodian (at most 32).
+        #[arg(long)]
+        shares: u8,
+        /// A new directory for the share files.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+    /// Offline: check that these share files reconstruct their escrow key (nothing is written).
+    Verify {
+        #[arg(long = "share", required = true)]
+        shares: Vec<PathBuf>,
+    },
+    /// Register the organisation's escrow recipient (from `e2ee escrow create`) as an
+    /// owner, and grant it every epoch this device holds; later epochs include it.
+    Set {
+        #[arg(long, env = "DYNODOC_PROJECT")]
+        project: Uuid,
+        #[arg(long)]
+        recipient_key: String,
+    },
+    /// Restore a member's access with escrow: `t` custodians' share files reconstruct the escrow
+    /// key in memory, its grants open, and every epoch is re-sealed to the member's new device
+    /// (verified by fingerprint). Recorded as `escrow_recover` in the log, which members see.
+    Recover {
+        #[arg(long, env = "DYNODOC_PROJECT")]
+        project: Uuid,
+        #[arg(long = "share", required = true)]
+        shares: Vec<PathBuf>,
+        #[arg(long)]
+        identity: Uuid,
+        #[arg(long)]
+        signing_key: String,
+        #[arg(long)]
+        encryption_key: String,
+        /// The 60 digits read from the member's new device out of band.
+        #[arg(long)]
+        expect_fingerprint: String,
+        /// The organisation's approval ticket for this recovery.
+        #[arg(long)]
+        ticket: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -123,35 +173,9 @@ pub enum Action {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Register the organisation's escrow recipient (from `dynodoc escrow create`) as an
-    /// owner, and grant it every epoch this device holds; later epochs include it.
-    EscrowSet {
-        #[arg(long, env = "DYNODOC_PROJECT")]
-        project: Uuid,
-        #[arg(long)]
-        recipient_key: String,
-    },
-    /// Restore a member's access with escrow: `t` custodians' share files reconstruct the escrow
-    /// key in memory, its grants open, and every epoch is re-sealed to the member's new device
-    /// (verified by fingerprint). Recorded as `escrow_recover` in the log, which members see.
-    EscrowRecover {
-        #[arg(long, env = "DYNODOC_PROJECT")]
-        project: Uuid,
-        #[arg(long = "share", required = true)]
-        shares: Vec<PathBuf>,
-        #[arg(long)]
-        identity: Uuid,
-        #[arg(long)]
-        signing_key: String,
-        #[arg(long)]
-        encryption_key: String,
-        /// The 60 digits read from the member's new device out of band.
-        #[arg(long)]
-        expect_fingerprint: String,
-        /// The organisation's approval ticket for this recovery.
-        #[arg(long)]
-        ticket: String,
-    },
+    /// Offline & online escrow ceremony (create, verify, set, recover).
+    #[command(subcommand)]
+    Escrow(EscrowSubAction),
     /// Use a recovery key: add this device with the recovery signer and grant it every epoch.
     RecoveryUse {
         #[arg(long, env = "DYNODOC_PROJECT")]
@@ -765,8 +789,26 @@ fn typed(prompt: &str) -> anyhow::Result<String> {
 }
 
 pub async fn run(options: Options) -> anyhow::Result<()> {
-    let keys =
-        crate::signing::load_device_keys(&options.key, &crate::passphrase::Sources::current())?;
+    match &options.action {
+        Action::Escrow(EscrowSubAction::Create {
+            threshold,
+            shares,
+            out_dir,
+        }) => {
+            return crate::escrow::create(*threshold, *shares, out_dir);
+        }
+        Action::Escrow(EscrowSubAction::Verify { shares }) => {
+            return crate::escrow::verify(shares);
+        }
+        _ => {}
+    }
+
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    let key_path = cfg.resolve_key(options.key).ok_or_else(|| {
+        anyhow!("--key (or DYNODOC_KEY / config / default device.key) is required")
+    })?;
+    let keys = crate::signing::load_device_keys(&key_path, &crate::passphrase::Sources::current())?;
     if keys.legacy {
         eprintln!("note: this key file derives its encryption key from the signing key; `dynodoc device protect` gives it a separate one (dynodoc-key-v2) without changing either key");
     }
@@ -785,7 +827,8 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let remote_raw = options
         .remote
         .as_deref()
-        .ok_or_else(|| anyhow!("provide --remote URL_OR_JSON (or DYNODOC_REMOTE)"))?;
+        .or(cfg.remote.as_deref())
+        .ok_or_else(|| anyhow!("provide --remote URL_OR_JSON (or DYNODOC_REMOTE / config)"))?;
     let base = crate::config::resolve_remote_url(remote_raw, options.allow_loopback_http)?;
     let token_path = options.token_file.as_deref().ok_or_else(|| {
         anyhow!("this e2ee command needs an account bearer token via --token-file FILE")
@@ -808,7 +851,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         enc,
         pins: options
             .pins_file
-            .unwrap_or_else(|| options.key.with_extension("e2ee-pins.json")),
+            .unwrap_or_else(|| key_path.with_extension("e2ee-pins.json")),
     };
     match options.action {
         Action::Fingerprint => unreachable!("handled offline above"),
@@ -998,10 +1041,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 .await?;
             println!("Recovery key written to {} (keep it offline; it is shown nowhere else). {n} epoch grant(s) made.", out.display());
         }
-        Action::EscrowSet {
+        Action::Escrow(EscrowSubAction::Create { .. } | EscrowSubAction::Verify { .. }) => {
+            unreachable!("handled offline above")
+        }
+        Action::Escrow(EscrowSubAction::Set {
             project,
             recipient_key,
-        } => {
+        }) => {
             let (_, log) = c.log(project).await?;
             let set = c.entry(
                 project,
@@ -1014,7 +1060,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             let n = c.grant_all(project, &recipient_key, "escrow").await?;
             println!("Escrow recipient registered; {n} epoch grant(s) made. Members now see that the organisation can recover this project.");
         }
-        Action::EscrowRecover {
+        Action::Escrow(EscrowSubAction::Recover {
             project,
             shares,
             identity,
@@ -1022,7 +1068,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             encryption_key,
             expect_fingerprint,
             ticket,
-        } => {
+        }) => {
             let (_, digits) = records::fingerprint(&signing_key, &encryption_key)?;
             let norm = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
             ensure!(

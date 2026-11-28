@@ -37,7 +37,7 @@ pub enum Action {
         proof: PathBuf,
         new_key: String,
         #[arg(long)]
-        confirm_break: bool,
+        yes: bool,
     },
     /// List the authority statements (rotations and recorded breaks) this journal accepted.
     Authority,
@@ -47,7 +47,7 @@ pub enum Action {
     Revoke {
         /// Confirm permanent local pin revocation without prompting.
         #[arg(long)]
-        confirm_revoke: bool,
+        yes: bool,
     },
     /// Sign a key transition at the current pin using both old and new keys.
     SignRotation { old_key: PathBuf, new_key: PathBuf },
@@ -55,6 +55,19 @@ pub enum Action {
     Rotate {
         transition: PathBuf,
         receipt: PathBuf,
+    },
+    /// Write the newest transparency checkpoint the journal holds for `--origin` (air-gapped exchange).
+    ExportCheckpoint {
+        #[arg(long)]
+        origin: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import a cosigned transparency checkpoint from a file under `--policy`.
+    ImportCheckpoint {
+        file: PathBuf,
+        #[arg(long)]
+        policy: PathBuf,
     },
 }
 fn read(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
@@ -186,6 +199,22 @@ pub async fn run(path: PathBuf, scope: Scope, action: Action) -> anyhow::Result<
             let pin = Pin::trust_checkpoint(&scope, &trusted_key, json(&receipt, 8192)?)?;
             serde_json::json!({"receipt":pin.receipt().verify()?,"scope":scope,"signature_valid":true})
         }
+        Action::ExportCheckpoint { origin, out } => {
+            return crate::transparency::run(crate::transparency::Action::ExportCheckpoint {
+                journal: path,
+                origin,
+                out,
+            })
+            .await;
+        }
+        Action::ImportCheckpoint { file, policy } => {
+            return crate::transparency::run(crate::transparency::Action::ImportCheckpoint {
+                file,
+                policy,
+                journal: path,
+            })
+            .await;
+        }
         action => {
             let journal = ReceiptJournal::open(&path).await?;
             let result: anyhow::Result<serde_json::Value> = async {
@@ -214,11 +243,11 @@ pub async fn run(path: PathBuf, scope: Scope, action: Action) -> anyhow::Result<
                     Action::AcceptBreak {
                         proof,
                         new_key,
-                        confirm_break,
+                        yes,
                     } => {
                         anyhow::ensure!(
-                            confirm_break,
-                            "this trusts a new authority key after a recorded break; re-run with --confirm-break once NEW_KEY was obtained independently of the server"
+                            yes,
+                            "this trusts a new authority key after a recorded break; re-run with --yes once NEW_KEY was obtained independently of the server"
                         );
                         let bundle: ChainProof = json(&proof, 4 * 1024 * 1024)?;
                         accept_break(&journal, &scope, &bundle, &new_key).await?
@@ -227,12 +256,12 @@ pub async fn run(path: PathBuf, scope: Scope, action: Action) -> anyhow::Result<
                         serde_json::json!({"statements": journal.statements().await?})
                     }
                     Action::Show => serde_json::to_value(journal.pin(&scope).await?)?,
-                    Action::Revoke { confirm_revoke } => {
-                        if !confirm_revoke {
+                    Action::Revoke { yes } => {
+                        if !yes {
                             use std::io::{BufRead, IsTerminal, Write};
                             anyhow::ensure!(
                                 std::io::stdin().is_terminal(),
-                                "refusing to permanently revoke local receipt pin without --confirm-revoke"
+                                "refusing to permanently revoke local receipt pin without --yes"
                             );
                             eprint!(
                                 "Permanently revoke local receipt pin for branch '{}'? Receipt retries cannot revive it. [y/N]: ",
@@ -269,7 +298,10 @@ pub async fn run(path: PathBuf, scope: Scope, action: Action) -> anyhow::Result<
                             .rotate(&scope, &json(&transition, 8192)?, &json(&receipt, 8192)?)
                             .await?,
                     )?,
-                    Action::Sign { .. } | Action::Verify { .. } => unreachable!(),
+                    Action::Sign { .. }
+                    | Action::Verify { .. }
+                    | Action::ExportCheckpoint { .. }
+                    | Action::ImportCheckpoint { .. } => unreachable!(),
                 })
             }
             .await;
