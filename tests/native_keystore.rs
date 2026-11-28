@@ -17,18 +17,21 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+static SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch() -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "dynodoc-native-keystore-{}-{nanos}",
+        "dynodoc-native-keystore-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir(&dir).unwrap();

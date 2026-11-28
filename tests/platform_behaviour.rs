@@ -1,5 +1,5 @@
 //! Behaviour that depends on the operating system's file system and text
-//! conventions, through the real `engine-cli` binary: paths with spaces, Bengali
+//! conventions, through the real `dynodoc` binary: paths with spaces, Bengali
 //! letters and `..` segments, forward slashes, the "never overwrite" rule on case
 //! sensitive and case insensitive file systems, and passphrase files saved with
 //! Windows line endings. Runs on every platform (no database, no key store); the
@@ -8,16 +8,22 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 const PASSPHRASE: &str = "synthetic platform test passphrase";
+static SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch() -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("dynodoc-platform-{}-{nanos}", std::process::id()));
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "dynodoc-platform-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
     std::fs::create_dir(&dir).unwrap();
     dir
 }
