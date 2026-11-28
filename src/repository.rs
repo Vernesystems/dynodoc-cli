@@ -47,12 +47,6 @@ impl From<RecoveryKind> for recovery::Kind {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-pub enum PlanFormat {
-    Json,
-    Text,
-}
-
 /// Opt-in same-file convergence for `merge`; omit the flag for explicit-only.
 #[derive(Clone, Copy, ValueEnum)]
 pub enum SameFileMerge {
@@ -62,63 +56,12 @@ pub enum SameFileMerge {
 }
 
 #[derive(Subcommand)]
-pub enum Action {
-    /// Initialize or verify the local project database.
-    Init,
-    /// Inspect retained encoded bytes/object/commit/branch counts and limits.
-    ///
-    /// `bytes_used` and the limit are logical (canonical encoded bytes);
-    /// `stored_bytes` is what the rows physically hold after compression at rest.
-    Storage,
-    /// Compress existing object rows in place (local schema 3). Safe to repeat.
-    ///
-    /// New objects are compressed when written; this one-time command re-encodes
-    /// objects stored by earlier releases. Addresses, quotas and exported packets
-    /// do not change. Each batch is a short verified transaction: an object must
-    /// hash to its address and inflate back to the same bytes before its row is
-    /// replaced, and the persistent counters are checked against the batch. An
-    /// interrupted run keeps every committed batch; run it again to finish. It
-    /// does not shrink the database file by itself: add --vacuum for that. Needs a
-    /// writable repository.
-    Compact {
-        /// Rows examined per transaction (1-1024).
-        #[arg(long, default_value_t = 256)]
-        batch: usize,
-        /// Stop after about this many rows (use the printed `next` to resume).
-        #[arg(long)]
-        max_objects: Option<u64>,
-        #[arg(long, requires = "after_address")]
-        after_document: Option<uuid::Uuid>,
-        #[arg(long, requires = "after_document")]
-        after_address: Option<String>,
-        /// Return freed pages to the filesystem afterwards (checkpoint the
-        /// write-ahead log, then VACUUM); needs free disk space about the size
-        /// of the database file.
-        #[arg(long)]
-        vacuum: bool,
-        /// JSON report, or a plain-text summary of the same facts.
-        #[arg(long, value_enum, default_value_t = PlanFormat::Json)]
-        format: PlanFormat,
-    },
-    /// Local private inventory; do not publish it as a shared remote listing.
-    Objects {
-        #[arg(long, requires = "after_address")]
-        after_document: Option<uuid::Uuid>,
-        #[arg(long, requires = "after_document")]
-        after_address: Option<String>,
-        #[arg(long, default_value_t = 64)]
-        limit: usize,
-    },
-    /// Export one verified object as a base64 transfer packet.
-    ExportObject {
-        document: uuid::Uuid,
-        address: String,
-    },
+pub enum ArchiveAction {
     /// Export selected dependency closure and object graph as a history archive.
-    ArchiveExport {
-        /// Head commit address to export.
+    Export {
+        /// Head commit address or branch name to export.
         head: String,
-        /// Optional base commit address for incremental export.
+        /// Optional base commit address or branch name for incremental export.
         #[arg(long)]
         since: Option<String>,
         /// File path for the output archive (refuses overwrite).
@@ -126,7 +69,7 @@ pub enum Action {
         out: PathBuf,
     },
     /// Import a verified history archive without moving any branch.
-    ArchiveImport {
+    Import {
         /// Archive file to import.
         file: PathBuf,
         /// Expected head commit address.
@@ -134,7 +77,7 @@ pub enum Action {
         expect_head: String,
     },
     /// Verify an offline history archive without modifying the repository.
-    ArchiveVerify {
+    Verify {
         /// Archive file to verify.
         file: PathBuf,
         /// Expected head commit address.
@@ -142,7 +85,7 @@ pub enum Action {
         expect_head: String,
     },
     /// Read-only preflight analysis for commit recovery directly against an archive.
-    ArchiveRecoveryPreflight {
+    RecoveryPreflight {
         /// Archive file to inspect.
         file: PathBuf,
         /// Recovery kind: cherry-pick or revert.
@@ -161,9 +104,185 @@ pub enum Action {
         #[arg(long)]
         mainline: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HorizonAction {
+    /// Read-only horizon plan: what a history horizon under a retention policy would release.
+    Plan {
+        /// Retention policy JSON (`dynodoc.retention-policy.v1`).
+        #[arg(long)]
+        policy: PathBuf,
+        /// Released and pinned commits to list as examples (0-1000).
+        #[arg(long, default_value_t = 10)]
+        list: usize,
+        /// Instant, in milliseconds since the epoch, that `keep_within_days` counts back from.
+        #[arg(long)]
+        as_of_ms: Option<i64>,
+        /// Also write the canonical plan JSON to this new file (never overwrites).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Write the horizon record for a reviewed `horizon plan` hash, for signers to sign offline.
+    Draft {
+        #[arg(long)]
+        policy: PathBuf,
+        /// The `plan_hash` of the plan you reviewed.
+        #[arg(long)]
+        plan_hash: String,
+        /// Same meaning and default as for `horizon plan`; must equal the plan's.
+        #[arg(long)]
+        as_of_ms: Option<i64>,
+        /// Declared creation time; defaults to now. Signed, never verified.
+        #[arg(long)]
+        created_at_ms: Option<u64>,
+        /// New archive file (`dynodoc.history-archive` v1); never overwrites.
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// New file for the canonical record JSON; never overwrites.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Sign a horizon record with a local Ed25519 key, offline. Does not open the repository.
+    Sign {
+        record: PathBuf,
+        #[arg(long, env = "DYNODOC_KEY")]
+        key: PathBuf,
+        #[arg(long, value_enum, default_value_t = HorizonRole::Owner)]
+        role: HorizonRole,
+        /// New file for the signature JSON; never overwrites.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Apply a signed horizon: release the commits and objects the plan selects.
+    Apply {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        plan_hash: String,
+        /// The record from `horizon draft`.
+        #[arg(long)]
+        record: PathBuf,
+        /// Signature files from `horizon sign` (repeatable).
+        #[arg(long = "signature")]
+        signatures: Vec<PathBuf>,
+        /// Also sign now with this key (role from --role).
+        #[arg(long, env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = HorizonRole::Owner)]
+        role: HorizonRole,
+        #[arg(long)]
+        as_of_ms: Option<i64>,
+        /// The archive the record names.
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// Release in resumable batches of at most N deletions per transaction.
+        #[arg(long)]
+        batch: Option<u64>,
+    },
+    /// Every stored horizon with its record, signatures and policy.
+    Show,
+    /// Check every horizon invariant (H1 to H9) without changing anything.
+    Verify,
+    /// Restore what horizon --sequence released from its archive.
+    Rehydrate {
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        archive: PathBuf,
+    },
+    /// Check an archive offline against its signed horizon envelope.
+    VerifyArchive {
+        #[arg(long)]
+        archive: PathBuf,
+        /// Canonical envelope JSON `{"horizon":..., "signatures":[...]}`.
+        #[arg(long)]
+        envelope: PathBuf,
+        #[arg(long)]
+        required: Option<u32>,
+        /// Local (owner and device keys) or shared (owner and authority keys).
+        #[arg(long)]
+        shared: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GcAction {
+    /// Read-only retention plan: what no branch head or recovery source reaches.
+    Plan {
+        /// Largest pinned reasons to include (1-100).
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Unreachable commits and staged objects to list as examples (0-1000).
+        #[arg(long, default_value_t = 10)]
+        list: usize,
+    },
+    /// Delete the staged objects of a reviewed `gc plan`; nothing else.
+    Run {
+        /// The `plan_hash` printed by `gc plan` for the state you reviewed.
+        #[arg(long)]
+        plan_hash: String,
+        /// Return freed pages to the filesystem after the deletion commits.
+        #[arg(long)]
+        vacuum: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PlumbingAction {
+    /// Local private object inventory.
+    Objects {
+        #[arg(long, requires = "after_address")]
+        after_document: Option<uuid::Uuid>,
+        #[arg(long, requires = "after_document")]
+        after_address: Option<String>,
+        #[arg(long, default_value_t = 64)]
+        limit: usize,
+    },
+    /// Export one verified object as a base64 transfer packet.
+    ExportObject {
+        document: uuid::Uuid,
+        address: String,
+    },
+    /// Import a private staging upload JSON batch, without moving any branch.
+    ImportObjects { input: PathBuf },
+    /// Store a DocumentState JSON graph; returns its typed root without publishing.
+    StoreState {
+        document: uuid::Uuid,
+        input: PathBuf,
+    },
+    /// Reconstruct an old or current state root as JSON.
+    ReadState { document: uuid::Uuid, root: String },
+}
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// Initialize or verify the local project database.
+    Init,
+    /// Inspect retained encoded bytes/object/commit/branch counts and limits.
+    Storage,
+    /// Compress existing object rows in place (local schema 3). Safe to repeat.
+    Compact {
+        /// Rows examined per transaction (1-1024).
+        #[arg(long, default_value_t = 256)]
+        batch: usize,
+        /// Stop after about this many rows (use the printed `next` to resume).
+        #[arg(long)]
+        max_objects: Option<u64>,
+        #[arg(long, requires = "after_address")]
+        after_document: Option<uuid::Uuid>,
+        #[arg(long, requires = "after_document")]
+        after_address: Option<String>,
+        /// Return freed pages to the filesystem afterwards.
+        #[arg(long)]
+        vacuum: bool,
+    },
+    /// History archive export, import, offline verify, and recovery preflight.
+    #[command(subcommand)]
+    Archive(ArchiveAction),
     /// Export a local historical file as a normalized-state JSON envelope.
     ExportFile {
-        /// Commit address containing the file.
+        /// Commit address or branch name containing the file.
         #[arg(long)]
         commit: String,
         /// Path of the file within the commit.
@@ -207,7 +326,7 @@ pub enum Action {
         state: PathBuf,
         /// Companion attestation file (defaults to `<state>.dynoattest`).
         #[arg(long)]
-        attestation: Option<PathBuf>,
+        attestation: Option<std::path::PathBuf>,
         /// Expected commit address (optional).
         #[arg(long)]
         commit: Option<String>,
@@ -220,20 +339,19 @@ pub enum Action {
         /// Maximum allowed authority epoch.
         #[arg(long)]
         max_epoch: Option<u32>,
-        /// Check only that the embedded key signed these bytes, trusting nobody: the result is
-        /// labelled `signature_only`. Cannot be combined with `--trusted-key`.
+        /// Check only that the embedded key signed these bytes, trusting nobody.
         #[arg(long)]
         signature_only: bool,
     },
-    /// Compare two historical file revisions across commits or archives without extracting files to disk.
+    /// Compare two historical file revisions across commits or offline archives without extracting files to disk.
     HistoricalDiff {
-        /// First commit address.
+        /// First commit address or branch name.
         #[arg(long = "commit-a")]
         commit_a: String,
         /// Path in first commit.
         #[arg(long = "path-a")]
         path_a: Option<String>,
-        /// Second commit address.
+        /// Second commit address or branch name.
         #[arg(long = "commit-b")]
         commit_b: String,
         /// Path in second commit (defaults to path-a if omitted).
@@ -245,182 +363,13 @@ pub enum Action {
         /// Optional offline archive file (.dynoarc) to diff against.
         #[arg(long)]
         archive: Option<PathBuf>,
-        /// Emit structural diff as JSON.
-        #[arg(long)]
-        json: bool,
     },
-    /// Import a private staging upload JSON batch, without moving any branch.
-    ImportObjects { input: PathBuf },
-    /// Read-only retention plan: what no branch head or recovery source reaches.
-    ///
-    /// Reports unreachable commits and objects (staged, orphaned, superseded)
-    /// with encoded (logical) byte totals, the physical bytes stored after
-    /// compression, and what stays pinned and why. Deletes nothing.
-    /// Prints a deterministic `plan_hash` that `gc --plan-hash` requires. Opens
-    /// the database read-only: it never creates, upgrades or writes it.
-    GcPlan {
-        /// Largest pinned reasons to include (1-100).
-        #[arg(long, default_value_t = 10)]
-        top: usize,
-        /// Unreachable commits and staged objects to list as examples (0-1000).
-        #[arg(long, default_value_t = 10)]
-        list: usize,
-        /// Deterministic JSON, or a plain-text summary of the same facts.
-        #[arg(long, value_enum, default_value_t = PlanFormat::Json)]
-        format: PlanFormat,
-    },
-    /// Read-only horizon plan: what a history horizon under a retention policy
-    /// would release (docs/HORIZON-RECORD-V1.md). Deletes, signs and writes nothing.
-    ///
-    /// Heads, held and policy-pinned commits, merge bases, the recent window and the
-    /// recovery (v2) and same-file merge (v3) provenance they need stay; under tier
-    /// `history` every other commit would become a skeleton entry, under tier
-    /// `content` every commit stays and only unneeded file states are released.
-    /// Prints the canonical plan JSON on stdout and a short summary on stderr
-    /// (`--format text` prints only the summary). The plan hash binds the policy,
-    /// the branch heads and the three horizon roots, never the example count. Opens
-    /// the database read-only: it never creates, upgrades or writes it.
-    HorizonPlan {
-        /// Retention policy JSON (`dynodoc.retention-policy.v1`).
-        #[arg(long)]
-        policy: PathBuf,
-        /// Released and pinned commits to list as examples (0-1000).
-        #[arg(long, default_value_t = 10)]
-        list: usize,
-        /// Instant, in milliseconds since the epoch, that `keep_within_days` counts
-        /// back from. Defaults to the current time rounded down to a UTC day, so a
-        /// plan repeated on the same day is the same plan. Echoed in the plan.
-        #[arg(long)]
-        as_of_ms: Option<i64>,
-        /// Also write the canonical plan JSON to this new file (never overwrites).
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Canonical JSON plus a stderr summary, or the plain-text summary alone.
-        #[arg(long, value_enum, default_value_t = PlanFormat::Json)]
-        format: PlanFormat,
-    },
-    /// Write the horizon record for a reviewed `horizon-plan` hash, for signers to
-    /// sign offline (design section 6.2). With --archive, also writes the archive
-    /// of exactly the history the horizon releases and records its hash, so the
-    /// release can be undone with `horizon-rehydrate`. Reads the repository only.
-    HorizonDraft {
-        #[arg(long)]
-        policy: PathBuf,
-        /// The `plan_hash` of the plan you reviewed.
-        #[arg(long)]
-        plan_hash: String,
-        /// Same meaning and default as for `horizon-plan`; must equal the plan's.
-        #[arg(long)]
-        as_of_ms: Option<i64>,
-        /// Declared creation time; defaults to now. Signed, never verified.
-        #[arg(long)]
-        created_at_ms: Option<u64>,
-        /// New archive file (`dynodoc.history-archive` v1); never overwrites.
-        #[arg(long)]
-        archive: Option<PathBuf>,
-        /// New file for the canonical record JSON; never overwrites.
-        #[arg(long)]
-        out: PathBuf,
-    },
-    /// Sign a horizon record with a local Ed25519 key, offline. Prints the record
-    /// address: compare it with what the other signers saw. Does not open the
-    /// repository.
-    HorizonSign {
-        record: PathBuf,
-        #[arg(long, env = "DYNODOC_KEY")]
-        key: PathBuf,
-        #[arg(long, value_enum, default_value_t = HorizonRole::Owner)]
-        role: HorizonRole,
-        /// New file for the signature JSON; never overwrites.
-        #[arg(long)]
-        out: PathBuf,
-    },
-    /// Apply a signed horizon: release the commits and objects the plan selects.
-    ///
-    /// Recomputes the plan inside one write transaction and refuses unless its hash
-    /// equals --plan-hash and the record describes exactly that plan; checks the
-    /// signatures against the policy's `signatures.required` and the archive the
-    /// record names; deletes the released bodies and objects; checks every horizon
-    /// invariant before committing. A crash or any refusal changes nothing. The
-    /// first apply upgrades the repository to local schema 4, which older
-    /// binaries refuse to open. Back up the database file first.
-    HorizonApply {
-        #[arg(long)]
-        policy: PathBuf,
-        #[arg(long)]
-        plan_hash: String,
-        /// The record from `horizon-draft`.
-        #[arg(long)]
-        record: PathBuf,
-        /// Signature files from `horizon-sign` (repeatable).
-        #[arg(long = "signature")]
-        signatures: Vec<PathBuf>,
-        /// Also sign now with this key (role from --role).
-        #[arg(long)]
-        key: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = HorizonRole::Owner)]
-        role: HorizonRole,
-        #[arg(long)]
-        as_of_ms: Option<i64>,
-        /// The archive the record names.
-        #[arg(long)]
-        archive: Option<PathBuf>,
-        /// Release in resumable batches of at most N deletions per transaction instead
-        /// of one transaction (very large releases). Run the same command again after
-        /// an interruption to resume.
-        #[arg(long)]
-        batch: Option<u64>,
-    },
-    /// Every stored horizon with its record, signatures and policy.
-    HorizonShow,
-    /// Check every horizon invariant (H1 to H9) without changing anything; exits
-    /// non-zero on the first violation. Never needs a released body.
-    HorizonVerify,
-    /// Restore what horizon --sequence released from its archive. The horizon stays
-    /// in the chain, marked rehydrated.
-    HorizonRehydrate {
-        #[arg(long)]
-        sequence: u64,
-        #[arg(long)]
-        archive: PathBuf,
-    },
-    /// Check an archive offline against its signed horizon envelope (the
-    /// `horizon-show` record and signatures, or a server's envelope): header, every
-    /// commit signature and address, every object hash, trailer, hash and counts.
-    /// With --required, also checks that many distinct signatures. Does not open
-    /// the repository.
-    HorizonArchiveVerify {
-        #[arg(long)]
-        archive: PathBuf,
-        /// Canonical envelope JSON `{"horizon":..., "signatures":[...]}`.
-        #[arg(long)]
-        envelope: PathBuf,
-        #[arg(long)]
-        required: Option<u32>,
-        /// Local (owner and device keys) or shared (owner and authority keys).
-        #[arg(long)]
-        shared: bool,
-    },
-    /// Delete the staged objects of a reviewed gc-plan; nothing else.
-    ///
-    /// Recomputes the plan inside one write transaction and refuses unless its
-    /// hash equals --plan-hash (a branch moved or objects changed since the plan).
-    /// Deletes only stored objects that no stored commit references. Never deletes
-    /// commits, signatures, branch refs or any object a commit or recovery
-    /// source reaches. Repeating an applied hash changes nothing. --vacuum then
-    /// truncates the write-ahead log and runs VACUUM, which needs free disk space
-    /// about the size of the database file.
-    Gc {
-        /// The `plan_hash` printed by `gc-plan` for the state you reviewed.
-        #[arg(long)]
-        plan_hash: String,
-        /// Return freed pages to the filesystem after the deletion commits.
-        #[arg(long)]
-        vacuum: bool,
-        /// JSON report, or a plain-text summary of the same facts.
-        #[arg(long, value_enum, default_value_t = PlanFormat::Json)]
-        format: PlanFormat,
-    },
+    /// Retention horizons (plan, draft, sign, apply, show, verify, rehydrate, verify-archive).
+    #[command(subcommand)]
+    Horizon(HorizonAction),
+    /// Garbage collection planning and execution for unreferenced staged objects.
+    #[command(subcommand)]
+    Gc(GcAction),
     /// Explicitly set persistent capacity; never deletes retained history.
     StorageLimits {
         #[arg(long)]
@@ -432,13 +381,9 @@ pub enum Action {
         #[arg(long)]
         branches: i64,
     },
-    /// Store a DocumentState JSON graph; returns its typed root without publishing.
-    StoreState {
-        document: uuid::Uuid,
-        input: PathBuf,
-    },
-    /// Reconstruct an old or current state root as JSON.
-    ReadState { document: uuid::Uuid, root: String },
+    /// Low-level object and state plumbing operations.
+    #[command(subcommand)]
+    Plumbing(PlumbingAction),
     /// Sign and store a Commit JSON manifest with an existing Ed25519 PKCS#8 key.
     Commit {
         manifest: PathBuf,
@@ -447,6 +392,12 @@ pub enum Action {
         /// Ed25519 PKCS#8 key file (or the variable DYNODOC_KEY).
         #[arg(long = "key", env = "DYNODOC_KEY")]
         key_flag: Option<PathBuf>,
+        /// Atomically advance `--branch` (default `main`) to the new commit when its parent matches.
+        #[arg(long)]
+        update_branch: bool,
+        /// Branch to advance when `--update-branch` is passed (defaults to `DYNODOC_BRANCH` or `main`).
+        #[arg(long, env = "DYNODOC_BRANCH")]
+        branch: Option<String>,
     },
     /// Verify/import a signed commit after its parents and objects are available.
     ImportCommit { input: PathBuf },
@@ -465,9 +416,6 @@ pub enum Action {
         /// Retrieve all remaining first-parent commits across pages under limits.
         #[arg(long)]
         all: bool,
-        /// Format output as stable JSON instead of human-readable text.
-        #[arg(long)]
-        json: bool,
     },
     /// List local branches and their head commit addresses.
     Branches,
@@ -485,14 +433,6 @@ pub enum Action {
     /// Return all best common ancestors of two commits.
     MergeBases { left: String, right: String },
     /// Compare three stored project commits without changing a branch or file.
-    ///
-    /// Paths edited on both sides stay whole-file conflicts. When both sides keep
-    /// the same document, `same_file_convergence` also reports a dry-run
-    /// node/field merge: clean or not, the address it would have, and conflicts.
-    /// With --explain, `same_file_explain` also says, for each such path, which
-    /// rule and strategy of the merge policy decided each field and why (JSON and
-    /// readable text), and which invariants the merged state breaks. Nothing is
-    /// stored or signed.
     Compare {
         base: String,
         left: String,
@@ -500,30 +440,17 @@ pub enum Action {
         /// Explain how the merge policy decides each same-document conflicting path.
         #[arg(long)]
         explain: bool,
-        /// A `dynodoc.merge-policy.v1` JSON file to explain with, instead of the
-        /// built-in `dynodoc.default.v1`. `merge --project-merge clean` records the
-        /// policy it used in a v4 commit; `merge` without it uses the default.
+        /// A `dynodoc.merge-policy.v1` JSON file to explain with.
         #[arg(long, requires = "explain")]
         merge_policy: Option<PathBuf>,
-        /// Also plan by document identity (`plan_v2`): renames that follow edits,
-        /// documents that need a node merge, project conflicts with their class and
-        /// whether they can ever be automatic, and path portability warnings.
+        /// Also plan by document identity (`plan_v2`).
         #[arg(long)]
         project_constraints: bool,
+        /// Write a starter conflict-resolution JSON template when conflicts exist.
+        #[arg(long)]
+        write_template: Option<PathBuf>,
     },
     /// Sign/store a two-parent merge of LEFT (first parent) and RIGHT.
-    ///
-    /// The base is the unique best common ancestor; criss-cross and disconnected
-    /// histories are refused. Independent changes combine as in `compare`; every
-    /// conflicting path needs an explicit choice in --resolutions (FileEntry, or
-    /// null to delete). With --same-file-merge clean, a path edited on both sides
-    /// that keeps one document identity is merged node by node and field by field
-    /// when that is clean in both orientations: the merged state is stored first
-    /// and recorded in the signed commit (format v3). Paths with node or field
-    /// conflicts still need an explicit choice. Publish separately with set-head.
-    /// With --explain, `explain` lists how the default merge policy decided each
-    /// path merged this way, as `compare --explain` does; it is printed only when
-    /// the merge succeeds.
     Merge {
         left: String,
         right: String,
@@ -543,22 +470,26 @@ pub enum Action {
         /// Explain how each automatically merged path was decided.
         #[arg(long)]
         explain: bool,
-        /// Merge by document identity (commit format v4): renames follow edits,
-        /// edits follow moves, splits and joins, project constraints, and every
-        /// automatic decision recorded with the merge policy. Conflicts need a
-        /// choice in --choices (resolution file v2); a rejected merge stores nothing.
+        /// Merge by document identity (commit format v4).
         #[arg(long, value_enum, conflicts_with_all = ["same_file_merge", "resolutions"])]
         project_merge: Option<SameFileMerge>,
-        /// The `dynodoc.merge-policy.v1` file a project merge decides under
-        /// (default `dynodoc.default.v1`); its canonical form is signed into the commit.
+        /// The `dynodoc.merge-policy.v1` file a project merge decides under.
         #[arg(long, requires = "project_merge")]
         merge_policy: Option<PathBuf>,
         /// Resolution file v2: `{"version":2,"choices":[{"conflict":ID,"take":"left|right|delete"}]}`.
         #[arg(long, requires = "project_merge")]
         choices: Option<PathBuf>,
+        /// Atomically advance `--branch` (default `main`) from `left` to the new merge commit.
+        #[arg(long)]
+        update_branch: bool,
+        /// Branch to advance when `--update-branch` is passed (defaults to `DYNODOC_BRANCH` or `main`).
+        #[arg(long, env = "DYNODOC_BRANCH")]
+        branch: Option<String>,
+        /// Write a starter conflict-resolution JSON template when conflicts block the merge.
+        #[arg(long)]
+        write_template: Option<PathBuf>,
     },
-    /// Move (or with --copy, copy) node subtrees from one document to another, as a
-    /// signed one-parent v4 commit on ONTO with derived node ids. Publish with set-head.
+    /// Move (or with --copy, copy) node subtrees from one document to another.
     Relocate {
         /// DOCUMENT_UUID:NODE[,NODE...]
         #[arg(long)]
@@ -626,7 +557,6 @@ pub enum Action {
         node: String,
     },
     /// Re-run the recorded strategy of a stored merge commit's same-file records.
-    /// With --explain, also print how the default merge policy decides each.
     VerifyMerge {
         commit: String,
         #[arg(long)]
@@ -665,14 +595,17 @@ pub enum Action {
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> anyhow::Result<T> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    std::fs::File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
         .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
     anyhow::ensure!(
         bytes.len() <= limit,
-        "input exceeds the local command's byte limit"
+        "input {} exceeds the local command's {limit}-byte limit",
+        path.display()
     );
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON in {}", path.display()))
 }
 
 #[derive(serde::Deserialize)]
@@ -761,6 +694,7 @@ struct MergeArgs {
     message: String,
     authored_at_ms: i64,
     explain: bool,
+    write_template: Option<PathBuf>,
 }
 
 /// Prepare, sign and store one merge. Nothing is stored while a conflict is open.
@@ -780,15 +714,29 @@ async fn merge_value(
         )
         .await?;
     let Some(commit) = merge.commit else {
+        let mut wrote_note = String::new();
+        if let Some(tpl) = args.write_template {
+            let left_commit = repo.commit(&args.left).await?.commit;
+            let template_map: BTreeMap<String, Option<FileEntry>> = merge
+                .unresolved
+                .iter()
+                .map(|path| (path.clone(), left_commit.files.get(path).cloned()))
+                .collect();
+            let bytes = serde_json::to_vec_pretty(&template_map)?;
+            write_new(&tpl, &bytes)?;
+            wrote_note = format!("; wrote resolution template to {}", tpl.display());
+        }
         let hint = if args.same_file == SameFile::Off {
             " (or use --same-file-merge clean for edits to one document that merge cleanly)"
         } else {
             ""
         };
         anyhow::bail!(
-            "{} conflicting path(s) need an explicit resolution in --resolutions: {}{hint}",
+            "{} conflicting path(s) need an explicit resolution in --resolutions: {}{}{}",
             merge.unresolved.len(),
-            merge.unresolved.join(", ")
+            merge.unresolved.join(", "),
+            hint,
+            wrote_note
         );
     };
     let explain = if args.explain {
@@ -882,6 +830,7 @@ async fn relocate_value(
 }
 
 /// Prepare, sign and store a v4 project merge; nothing is stored on a conflict.
+#[allow(clippy::too_many_arguments)]
 async fn project_merge_value(
     repo: &LocalRepository,
     (left, right): (Address, Address),
@@ -889,11 +838,24 @@ async fn project_merge_value(
     choices: &engine_core::repository::project::ResolutionFile,
     (authored_at_ms, message): (i64, String),
     key: &dyn engine_core::repository::Signer,
+    write_template: Option<&Path>,
 ) -> anyhow::Result<serde_json::Value> {
     let merge = repo
         .prepare_project_merge(&left, &right, policy, choices, authored_at_ms, message)
         .await?;
     let Some(commit) = merge.commit else {
+        let mut wrote_note = String::new();
+        if let Some(tpl) = write_template {
+            let template = serde_json::json!({
+                "version": 2,
+                "choices": merge.report.conflicts.iter().map(|c| serde_json::json!({
+                    "conflict": c.id,
+                    "take": "left"
+                })).collect::<Vec<_>>()
+            });
+            write_new(tpl, &serde_json::to_vec_pretty(&template)?)?;
+            wrote_note = format!("; wrote v2 resolution template to {}", tpl.display());
+        }
         let list: Vec<String> = merge
             .report
             .conflicts
@@ -901,9 +863,10 @@ async fn project_merge_value(
             .map(|c| format!("{} ({:?}: {})", c.id, c.auto, c.detail))
             .collect();
         anyhow::bail!(
-            "{} project conflict(s) need a choice in --choices: {}",
+            "{} project conflict(s) need a choice in --choices: {}{}",
             list.len(),
-            list.join("; ")
+            list.join("; "),
+            wrote_note
         );
     };
     let signed = SignedCommit::sign(commit, key)?;
@@ -918,6 +881,40 @@ async fn project_merge_value(
     }))
 }
 
+async fn advance_branch_head(
+    repo: &LocalRepository,
+    branch: &str,
+    expected_parent: Option<&Address>,
+    new_head: &Address,
+) -> anyhow::Result<serde_json::Value> {
+    let current = repo.head(branch).await?;
+    let matches_parent = match (&current, expected_parent) {
+        (None, None) => true,
+        (Some(head), Some(expected)) => &head.commit == expected,
+        (Some(head), None) => anyhow::bail!(
+            "refusing --update-branch on {branch}: branch already points to {}, expected no parents",
+            head.commit.as_str()
+        ),
+        (None, Some(expected)) => anyhow::bail!(
+            "refusing --update-branch on {branch}: branch does not exist yet, expected parent {}",
+            expected.as_str()
+        ),
+    };
+    anyhow::ensure!(
+        matches_parent,
+        "refusing --update-branch on {branch}: branch head {} does not match expected parent {}",
+        current
+            .as_ref()
+            .map(|h| h.commit.as_str())
+            .unwrap_or("<none>"),
+        expected_parent.map(|a| a.as_str()).unwrap_or("<none>"),
+    );
+    let updated = repo
+        .compare_and_swap(branch, current.as_ref(), new_head)
+        .await?;
+    Ok(serde_json::to_value(updated)?)
+}
+
 /// A retention policy file, parsed and validated; every problem is listed in the error.
 fn load_retention_policy(path: &Path) -> anyhow::Result<Policy> {
     let mut bytes = Vec::new();
@@ -929,14 +926,14 @@ fn load_retention_policy(path: &Path) -> anyhow::Result<Policy> {
         .map_err(|errors| anyhow::anyhow!("invalid retention policy {}:\n{errors}", path.display()))
 }
 
-/// The text `horizon-plan` prints on stdout; the other rendering goes to stderr.
+/// The text `horizon plan` prints on stdout; JSON output writes canonical JSON on stdout.
 async fn horizon_plan(
     repo: &LocalRepository,
     policy: &Path,
     list: usize,
     as_of_ms: Option<i64>,
     out: Option<PathBuf>,
-    format: PlanFormat,
+    json_output: bool,
 ) -> anyhow::Result<String> {
     let policy = load_retention_policy(policy)?;
     // A time rule needs an instant; the plan carries it, never an ambient clock.
@@ -957,15 +954,11 @@ async fn horizon_plan(
             .with_context(|| format!("creating {}", out.display()))?
             .write_all(canonical.as_bytes())?;
     }
-    Ok(match format {
-        PlanFormat::Json => {
-            eprint!("{}", plan.summary());
-            format!(
-                "{canonical}
-"
-            )
-        }
-        PlanFormat::Text => plan.summary(),
+    Ok(if json_output {
+        eprint!("{}", plan.summary());
+        format!("{canonical}\n")
+    } else {
+        plan.summary()
     })
 }
 
@@ -1026,7 +1019,7 @@ fn horizon_as_of(policy: &Policy, given: Option<i64>) -> anyhow::Result<Option<i
 const DEFAULT_REPO_REL_PATH: &str = ".dynodoc/repo.sqlite";
 
 /// Walk up from the current working directory looking for `.dynodoc/repo.sqlite`.
-fn discover_repo() -> anyhow::Result<Option<PathBuf>> {
+pub(crate) fn discover_repo() -> anyhow::Result<Option<PathBuf>> {
     let cwd = std::env::current_dir().context("reading current working directory")?;
     for dir in cwd.ancestors() {
         let candidate = dir.join(DEFAULT_REPO_REL_PATH);
@@ -1035,6 +1028,10 @@ fn discover_repo() -> anyhow::Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+pub(crate) async fn inspect_project(path: &Path) -> anyhow::Result<uuid::Uuid> {
+    Ok(LocalRepository::inspect_project(path).await?)
 }
 
 fn resolve_branch_default(branch: Option<String>) -> String {
@@ -1052,7 +1049,10 @@ fn resolve_authored_at_ms(authored_at_ms: Option<i64>) -> i64 {
 }
 
 /// Resolve either a 64-hex commit address or a local branch name to a commit address.
-async fn resolve_commit_ref(repo: &LocalRepository, spec: &str) -> anyhow::Result<Address> {
+pub(crate) async fn resolve_commit_ref(
+    repo: &LocalRepository,
+    spec: &str,
+) -> anyhow::Result<Address> {
     if let Ok(addr) = Address::try_from(spec.to_string()) {
         return Ok(addr);
     }
@@ -1066,10 +1066,9 @@ async fn resolve_commit_ref(repo: &LocalRepository, spec: &str) -> anyhow::Resul
 fn allows_omitted_repo_file(action: &Action) -> bool {
     matches!(
         action,
-        Action::ArchiveVerify { .. }
-            | Action::HorizonSign { .. }
-            | Action::HorizonArchiveVerify { .. }
-            | Action::ArchiveRecoveryPreflight { onto: Some(_), .. }
+        Action::Archive(
+            ArchiveAction::Verify { .. } | ArchiveAction::RecoveryPreflight { onto: Some(_), .. }
+        ) | Action::Horizon(HorizonAction::Sign { .. } | HorizonAction::VerifyArchive { .. })
             | Action::HistoricalDiff {
                 archive: Some(_),
                 ..
@@ -1081,9 +1080,11 @@ fn is_read_only_action(action: &Action) -> bool {
     matches!(
         action,
         Action::Storage
-            | Action::Objects { .. }
-            | Action::ExportObject { .. }
-            | Action::ReadState { .. }
+            | Action::Plumbing(
+                PlumbingAction::Objects { .. }
+                    | PlumbingAction::ExportObject { .. }
+                    | PlumbingAction::ReadState { .. }
+            )
             | Action::Show { .. }
             | Action::Log { .. }
             | Action::Head { .. }
@@ -1093,12 +1094,14 @@ fn is_read_only_action(action: &Action) -> bool {
             | Action::Lineage { .. }
             | Action::VerifyMerge { .. }
             | Action::RecoveryPlan { .. }
-            | Action::GcPlan { .. }
-            | Action::HorizonPlan { .. }
-            | Action::HorizonDraft { .. }
-            | Action::HorizonShow
-            | Action::HorizonVerify
-            | Action::ArchiveExport { .. }
+            | Action::Gc(GcAction::Plan { .. })
+            | Action::Horizon(
+                HorizonAction::Plan { .. }
+                    | HorizonAction::Draft { .. }
+                    | HorizonAction::Show
+                    | HorizonAction::Verify
+            )
+            | Action::Archive(ArchiveAction::Export { .. })
             | Action::ExportFile { .. }
             | Action::AttestState { .. }
             | Action::VerifyStateAttestation { .. }
@@ -1109,9 +1112,8 @@ fn requires_existing_repo_file(action: &Action) -> bool {
     is_read_only_action(action)
         || matches!(
             action,
-            Action::Gc { .. }
-                | Action::HorizonApply { .. }
-                | Action::HorizonRehydrate { .. }
+            Action::Gc(GcAction::Run { .. })
+                | Action::Horizon(HorizonAction::Apply { .. } | HorizonAction::Rehydrate { .. })
                 | Action::Compact { .. }
                 | Action::StorageLimits { .. }
                 | Action::Merge { .. }
@@ -1122,13 +1124,19 @@ fn requires_existing_repo_file(action: &Action) -> bool {
         )
 }
 
-/// Resolve repo path and project UUID for `engine-cli repo`, supporting `.dynodoc/repo.sqlite`
+/// Resolve repo path and project UUID for `dynodoc repo`, supporting config, `.dynodoc/repo.sqlite`
 /// discovery, auto-reading `project` from `local_meta`, and auto-UUID generation on `init`.
-pub async fn run_repo(
+pub async fn run_repo_with_options(
     repo: Option<PathBuf>,
     project: Option<uuid::Uuid>,
     action: Action,
+    json_output: bool,
 ) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    let repo = repo.or(cfg.repo);
+    let project = project.or(cfg.project);
+
     if matches!(action, Action::Init) {
         let path = repo.unwrap_or_else(|| PathBuf::from(DEFAULT_REPO_REL_PATH));
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1140,7 +1148,7 @@ pub async fn run_repo(
             None if path.is_file() => LocalRepository::inspect_project(&path).await?,
             None => uuid::Uuid::new_v4(),
         };
-        return run(path, project, action).await;
+        return run_with_json(path, project, action, json_output).await;
     }
 
     let discovered = match repo {
@@ -1153,7 +1161,7 @@ pub async fn run_repo(
             let project = project.ok_or_else(|| {
                 anyhow::anyhow!("--project (or DYNODOC_PROJECT) is required when no repository is present")
             })?;
-            return run(PathBuf::from(":memory:"), project, action).await;
+            return run_with_json(PathBuf::from(":memory:"), project, action, json_output).await;
         }
         None => anyhow::bail!(
             "no repository found in current or parent directories (run 'dynodoc repo init' or pass --repo)"
@@ -1170,21 +1178,31 @@ pub async fn run_repo(
             path.display()
         ),
     };
-    run(path, project, action).await
+    run_with_json(path, project, action, json_output).await
 }
 
+#[cfg(test)]
 pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::Result<()> {
+    run_with_json(path, project, action, true).await
+}
+
+pub async fn run_with_json(
+    path: PathBuf,
+    project: uuid::Uuid,
+    action: Action,
+    json_output: bool,
+) -> anyhow::Result<()> {
     let address = |s: String| Address::try_from(s);
     let mut text = None;
     let mut vacuum_failure = None;
 
     let (output, repo) = match action {
-        Action::HorizonSign {
+        Action::Horizon(HorizonAction::Sign {
             record,
             key,
             role,
             out,
-        } => {
+        }) => {
             let record = HorizonRecord::from_bytes(&read_capped(
                 &record,
                 horizon_record::MAX_RECORD_BYTES,
@@ -1201,12 +1219,12 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                 None,
             )
         }
-        Action::HorizonArchiveVerify {
+        Action::Horizon(HorizonAction::VerifyArchive {
             archive,
             envelope,
             required,
             shared,
-        } => {
+        }) => {
             let envelope = Envelope::from_bytes(&read_capped(&envelope, MAX_ENVELOPE_BYTES)?)?;
             ensure!(
                 envelope.horizon.project == project,
@@ -1226,7 +1244,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                 None,
             )
         }
-        Action::ArchiveVerify { file, expect_head } => {
+        Action::Archive(ArchiveAction::Verify { file, expect_head }) => {
             let expect_head_addr = address(expect_head)?;
             anyhow::ensure!(
                 file.is_file(),
@@ -1258,7 +1276,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
             });
             (out, None)
         }
-        Action::ArchiveImport { file, expect_head } => {
+        Action::Archive(ArchiveAction::Import { file, expect_head }) => {
             let expect_head_addr = address(expect_head)?;
             anyhow::ensure!(
                 file.is_file(),
@@ -1303,14 +1321,14 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
             });
             (out, Some(repo))
         }
-        Action::ArchiveRecoveryPreflight {
+        Action::Archive(ArchiveAction::RecoveryPreflight {
             file,
             kind,
             source,
             onto,
             branch,
             mainline,
-        } => {
+        }) => {
             let source_addr = address(source)?;
             let onto_addr = onto.map(address).transpose()?;
             let mainline_addr = mainline.map(address).transpose()?;
@@ -1372,7 +1390,6 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
             path_b,
             path: common_path,
             archive,
-            json,
         } => {
             let resolved_path_a = path_a.or_else(|| common_path.clone()).ok_or_else(|| {
                 anyhow::anyhow!("missing path for commit-a (provide --path-a or --path)")
@@ -1526,7 +1543,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
             };
 
             let out = serde_json::to_value(&report)?;
-            if !json {
+            if !json_output {
                 text = Some(if report.is_identical {
                     format!(
                         "Files are identical: {} ({}) == {} ({})\n",
@@ -1556,20 +1573,23 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                 LocalRepository::open(&path, project).await?
             };
             let out = match other_action {
-                Action::ArchiveVerify { .. }
-                | Action::ArchiveImport { .. }
-                | Action::HorizonSign { .. }
-                | Action::HorizonArchiveVerify { .. }
-                | Action::ArchiveRecoveryPreflight { .. }
+                Action::Archive(
+                    ArchiveAction::Verify { .. }
+                    | ArchiveAction::Import { .. }
+                    | ArchiveAction::RecoveryPreflight { .. },
+                )
+                | Action::Horizon(
+                    HorizonAction::Sign { .. } | HorizonAction::VerifyArchive { .. },
+                )
                 | Action::HistoricalDiff { .. } => unreachable!(),
-                Action::HorizonDraft {
+                Action::Horizon(HorizonAction::Draft {
                     policy,
                     plan_hash,
                     as_of_ms,
                     created_at_ms,
                     archive,
                     out,
-                } => {
+                }) => {
                     let policy = load_retention_policy(&policy)?;
                     let as_of_ms = horizon_as_of(&policy, as_of_ms)?;
                     let created_at_ms = match created_at_ms {
@@ -1588,9 +1608,9 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         )
                         .await?;
                     write_new(&out, &record.bytes()?)?;
-                    serde_json::json!({"record":record.address()?,"sequence":record.sequence,"counts":record.counts,"archive":record.archive,"out":out.display().to_string(),"instruction":"Each signer runs horizon-sign on this file; then horizon-apply with every signature."})
+                    serde_json::json!({"record":record.address()?,"sequence":record.sequence,"counts":record.counts,"archive":record.archive,"out":out.display().to_string(),"instruction":"Each signer runs `dynodoc repo horizon sign` on this file; then `horizon apply` with every signature."})
                 }
-                Action::HorizonApply {
+                Action::Horizon(HorizonAction::Apply {
                     policy,
                     plan_hash,
                     record,
@@ -1600,7 +1620,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     as_of_ms,
                     archive,
                     batch,
-                } => {
+                }) => {
                     let policy = load_retention_policy(&policy)?;
                     let as_of_ms = horizon_as_of(&policy, as_of_ms)?;
                     let record = HorizonRecord::from_bytes(&read_capped(
@@ -1648,9 +1668,13 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     };
                     serde_json::to_value(report)?
                 }
-                Action::HorizonShow => serde_json::to_value(repo.horizons().await?)?,
-                Action::HorizonVerify => serde_json::to_value(repo.horizon_verify().await?)?,
-                Action::HorizonRehydrate { sequence, archive } => {
+                Action::Horizon(HorizonAction::Show) => {
+                    serde_json::to_value(repo.horizons().await?)?
+                }
+                Action::Horizon(HorizonAction::Verify) => {
+                    serde_json::to_value(repo.horizon_verify().await?)?
+                }
+                Action::Horizon(HorizonAction::Rehydrate { sequence, archive }) => {
                     serde_json::to_value(repo.horizon_rehydrate(sequence, &archive).await?)?
                 }
                 Action::Init => {
@@ -1663,7 +1687,6 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     after_document,
                     after_address,
                     vacuum,
-                    format,
                 } => {
                     let after = match (after_document, after_address) {
                         (Some(document), Some(value)) => Some(ObjectKey {
@@ -1685,19 +1708,18 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         .as_ref()
                         .and_then(|v| v.error.clone())
                         .map(|e| format!("compaction committed but VACUUM failed: {e}"));
-                    match format {
-                        PlanFormat::Json => serde_json::to_value(&report)?,
-                        PlanFormat::Text => {
-                            text = Some(report.summary());
-                            serde_json::Value::Null
-                        }
+                    if json_output {
+                        serde_json::to_value(&report)?
+                    } else {
+                        text = Some(report.summary());
+                        serde_json::Value::Null
                     }
                 }
-                Action::Objects {
+                Action::Plumbing(PlumbingAction::Objects {
                     after_document,
                     after_address,
                     limit,
-                } => {
+                }) => {
                     let after = match (after_document, after_address) {
                         (Some(document), Some(value)) => Some(ObjectKey {
                             document: DocumentId(document),
@@ -1708,10 +1730,10 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     let keys = repo.inventory(after.as_ref(), limit).await?;
                     serde_json::json!({"objects":keys.iter().map(|k|serde_json::json!({"document":k.document,"address":k.address})).collect::<Vec<_>>()})
                 }
-                Action::ExportObject {
+                Action::Plumbing(PlumbingAction::ExportObject {
                     document,
                     address: value,
-                } => {
+                }) => {
                     let packet = repo
                         .object(&ObjectKey {
                             document: DocumentId(document),
@@ -1720,7 +1742,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         .await?;
                     serde_json::json!({"address":packet.key.address,"bytes":STANDARD.encode(packet.bytes)})
                 }
-                Action::ArchiveExport { head, since, out } => {
+                Action::Archive(ArchiveAction::Export { head, since, out }) => {
                     let head_addr = resolve_commit_ref(&repo, &head).await?;
                     let since_addr = match since {
                         Some(s) => Some(resolve_commit_ref(&repo, &s).await?),
@@ -1949,7 +1971,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         "state_digest": verified.state_digest,
                     })
                 }
-                Action::ImportObjects { input } => {
+                Action::Plumbing(PlumbingAction::ImportObjects { input }) => {
                     let batch: TransferBatch = read_json(&input, 1_500_000)?;
                     anyhow::ensure!(batch.objects.len() <= 64, "import at most 64 objects");
                     let mut bytes = 0usize;
@@ -1971,36 +1993,31 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     serde_json::json!({"new_objects":repo.import_objects(&packets).await?,"published":false})
                 }
-                Action::GcPlan { top, list, format } => {
+                Action::Gc(GcAction::Plan { top, list }) => {
                     let plan = repo
                         .gc_plan(GcPlanOptions {
                             top_reasons: top,
                             list,
                         })
                         .await?;
-                    match format {
-                        PlanFormat::Json => serde_json::to_value(&plan)?,
-                        PlanFormat::Text => {
-                            text = Some(plan.summary());
-                            serde_json::Value::Null
-                        }
+                    if json_output {
+                        serde_json::to_value(&plan)?
+                    } else {
+                        text = Some(plan.summary());
+                        serde_json::Value::Null
                     }
                 }
-                Action::HorizonPlan {
+                Action::Horizon(HorizonAction::Plan {
                     policy,
                     list,
                     as_of_ms,
                     out,
-                    format,
-                } => {
-                    text = Some(horizon_plan(&repo, &policy, list, as_of_ms, out, format).await?);
+                }) => {
+                    text =
+                        Some(horizon_plan(&repo, &policy, list, as_of_ms, out, json_output).await?);
                     serde_json::Value::Null
                 }
-                Action::Gc {
-                    plan_hash,
-                    vacuum,
-                    format,
-                } => {
+                Action::Gc(GcAction::Run { plan_hash, vacuum }) => {
                     let report = repo.gc_apply(&plan_hash, GcApplyOptions { vacuum }).await?;
                     // A failed shrink does not hide the deletion: print it, then fail.
                     vacuum_failure = report
@@ -2008,12 +2025,11 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         .as_ref()
                         .and_then(|v| v.error.clone())
                         .map(|e| format!("deletion committed but VACUUM failed: {e}"));
-                    match format {
-                        PlanFormat::Json => serde_json::to_value(&report)?,
-                        PlanFormat::Text => {
-                            text = Some(report.summary());
-                            serde_json::Value::Null
-                        }
+                    if json_output {
+                        serde_json::to_value(&report)?
+                    } else {
+                        text = Some(report.summary());
+                        serde_json::Value::Null
                     }
                 }
                 Action::StorageLimits {
@@ -2030,19 +2046,23 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     })
                     .await?,
                 )?,
-                Action::StoreState { document, input } => {
+                Action::Plumbing(PlumbingAction::StoreState { document, input }) => {
                     let state = read_json(&input, 16 * 1024 * 1024)?;
                     let (root, stats) = repo.write_state(DocumentId(document), &state).await?;
                     serde_json::json!({"state":root,"new_objects":stats.new_objects,"new_bytes":stats.new_bytes})
                 }
-                Action::ReadState { document, root } => serde_json::to_value(
-                    repo.read_state(DocumentId(document), &address(root)?)
-                        .await?,
-                )?,
+                Action::Plumbing(PlumbingAction::ReadState { document, root }) => {
+                    serde_json::to_value(
+                        repo.read_state(DocumentId(document), &address(root)?)
+                            .await?,
+                    )?
+                }
                 Action::Commit {
                     manifest,
                     key,
                     key_flag,
+                    update_branch,
+                    branch,
                 } => {
                     let key_path = key.or(key_flag).ok_or_else(|| {
                         anyhow::anyhow!(
@@ -2051,9 +2071,28 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     })?;
                     let commit: Commit =
                         read_json(&manifest, engine_core::repository::MAX_COMMIT_BYTES)?;
+                    let expected_parent = commit.parents.first().cloned();
+                    anyhow::ensure!(
+                        !update_branch || commit.parents.len() <= 1,
+                        "--update-branch on commit expects at most one parent"
+                    );
                     let key = crate::signing::load_signer(&key_path)?;
                     let signed = SignedCommit::sign(commit, &*key)?;
-                    serde_json::json!({"commit":repo.import_commit(&signed).await?})
+                    let commit_addr = repo.import_commit(&signed).await?;
+                    let mut out = serde_json::json!({"commit": commit_addr});
+                    if update_branch {
+                        let branch_name = resolve_branch_default(branch);
+                        let head = advance_branch_head(
+                            &repo,
+                            &branch_name,
+                            expected_parent.as_ref(),
+                            &commit_addr,
+                        )
+                        .await?;
+                        out["branch"] = serde_json::json!(branch_name);
+                        out["head"] = head;
+                    }
+                    out
                 }
                 Action::ImportCommit { input } => {
                     serde_json::json!({"commit":repo.import_commit(&read_json(&input, engine_core::repository::MAX_COMMIT_BYTES + 1024)?).await?})
@@ -2067,7 +2106,6 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     limit,
                     cursor,
                     all,
-                    json,
                 } => {
                     let commit_spec = resolve_branch_default(commit);
                     let commit_addr = resolve_commit_ref(&repo, &commit_spec).await?;
@@ -2084,7 +2122,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         all,
                     )
                     .await?;
-                    if json {
+                    if json_output {
                         serde_json::to_value(&format_local_log_json(&result)?)?
                     } else {
                         text = Some(format_local_log_text(&result));
@@ -2144,6 +2182,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     explain,
                     merge_policy,
                     project_constraints,
+                    write_template,
                 } => {
                     let policy = explain
                         .then(|| load_policy(merge_policy.as_deref()))
@@ -2162,7 +2201,38 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                             &repo.commit(&l).await?.commit,
                             &repo.commit(&r).await?.commit,
                         )?;
-                        output["project_plan"] = serde_json::to_value(plan)?;
+                        output["project_plan"] = serde_json::to_value(&plan)?;
+                        if let Some(ref tpl) = write_template {
+                            if !plan.conflicts.is_empty() {
+                                let template = serde_json::json!({
+                                    "version": 2,
+                                    "choices": plan.conflicts.iter().map(|c| serde_json::json!({
+                                        "conflict": c.id,
+                                        "take": "left"
+                                    })).collect::<Vec<_>>()
+                                });
+                                write_new(tpl, &serde_json::to_vec_pretty(&template)?)?;
+                                output["template"] = serde_json::json!(tpl.display().to_string());
+                            }
+                        }
+                    } else if let Some(ref tpl) = write_template {
+                        if let Some(conflicts) = output.get("conflicts").and_then(|v| v.as_array())
+                        {
+                            if !conflicts.is_empty() {
+                                let left_commit = repo.commit(&l).await?.commit;
+                                let mut template_map = BTreeMap::new();
+                                for c in conflicts {
+                                    if let Some(p) = c.get("path").and_then(|v| v.as_str()) {
+                                        template_map.insert(
+                                            p.to_string(),
+                                            left_commit.files.get(p).cloned(),
+                                        );
+                                    }
+                                }
+                                write_new(tpl, &serde_json::to_vec_pretty(&template_map)?)?;
+                                output["template"] = serde_json::json!(tpl.display().to_string());
+                            }
+                        }
                     }
                     output
                 }
@@ -2175,6 +2245,9 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     project_merge: Some(SameFileMerge::Clean),
                     merge_policy,
                     choices,
+                    update_branch,
+                    branch,
+                    write_template,
                     ..
                 } => {
                     let authored_at_ms = resolve_authored_at_ms(authored_at_ms);
@@ -2186,15 +2259,26 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     let left_addr = resolve_commit_ref(&repo, &left).await?;
                     let right_addr = resolve_commit_ref(&repo, &right).await?;
                     let key = crate::signing::load_signer(&key)?;
-                    project_merge_value(
+                    let mut out = project_merge_value(
                         &repo,
-                        (left_addr, right_addr),
+                        (left_addr.clone(), right_addr),
                         &policy,
                         &choices,
                         (authored_at_ms, message),
                         &*key,
+                        write_template.as_deref(),
                     )
-                    .await?
+                    .await?;
+                    if update_branch {
+                        let branch_name = resolve_branch_default(branch);
+                        let new_addr: Address = serde_json::from_value(out["commit"].clone())?;
+                        let head =
+                            advance_branch_head(&repo, &branch_name, Some(&left_addr), &new_addr)
+                                .await?;
+                        out["branch"] = serde_json::json!(branch_name);
+                        out["head"] = head;
+                    }
+                    out
                 }
                 Action::Merge {
                     left,
@@ -2206,6 +2290,9 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     authored_at_ms,
                     explain,
                     project_merge: None,
+                    update_branch,
+                    branch,
+                    write_template,
                     ..
                 } => {
                     let authored_at_ms = resolve_authored_at_ms(authored_at_ms);
@@ -2218,7 +2305,7 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                     // Load the key before anything is stored.
                     let key = crate::signing::load_signer(&key)?;
                     let args = MergeArgs {
-                        left: left_addr,
+                        left: left_addr.clone(),
                         right: right_addr,
                         same_file: match same_file_merge {
                             Some(SameFileMerge::Clean) => SameFile::Clean,
@@ -2228,8 +2315,19 @@ pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::
                         message,
                         authored_at_ms,
                         explain,
+                        write_template,
                     };
-                    merge_value(&repo, args, &*key).await?
+                    let mut out = merge_value(&repo, args, &*key).await?;
+                    if update_branch {
+                        let branch_name = resolve_branch_default(branch);
+                        let new_addr: Address = serde_json::from_value(out["commit"].clone())?;
+                        let head =
+                            advance_branch_head(&repo, &branch_name, Some(&left_addr), &new_addr)
+                                .await?;
+                        out["branch"] = serde_json::json!(branch_name);
+                        out["head"] = head;
+                    }
+                    out
                 }
                 Action::Relocate {
                     from,
@@ -2623,7 +2721,10 @@ pub fn format_local_log_text(result: &LocalLogResult) -> String {
                 out.push_str(&format!("Parent: {}\n", parent.as_str()));
             }
             out.push_str(&format!("Author: {}\n", entry.author_key));
-            out.push_str(&format!("Date:   {}\n", entry.authored_at_ms));
+            let formatted_date = chrono::DateTime::from_timestamp_millis(entry.authored_at_ms)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| entry.authored_at_ms.to_string());
+            out.push_str(&format!("Date:   {}\n", formatted_date));
             out.push('\n');
             match &entry.message {
                 engine_core::repository::log::BoundedMessage::Value(msg) => {
@@ -2676,7 +2777,8 @@ pub fn format_local_log_json(result: &LocalLogResult) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{Command, FromArgMatches};
+    use crate::{Cli, VerifyAction};
+    use clap::{Command, FromArgMatches, Parser};
     use engine_core::{
         materializer::{DocumentState, MaterializedNode},
         repository::FileEntry,
@@ -2969,15 +3071,12 @@ mod tests {
         let document = DocumentId(uuid::Uuid::new_v4());
         f.file(document, &[]).await;
         let (path, project) = (f.path.clone(), f.project);
-        for format in [PlanFormat::Json, PlanFormat::Text] {
-            run(
+        for json_out in [true, false] {
+            run_with_json(
                 path.clone(),
                 project,
-                Action::GcPlan {
-                    top: 3,
-                    list: 2,
-                    format,
-                },
+                Action::Gc(GcAction::Plan { top: 3, list: 2 }),
+                json_out,
             )
             .await
             .unwrap();
@@ -2986,11 +3085,7 @@ mod tests {
         let result = run(
             missing.clone(),
             project,
-            Action::GcPlan {
-                top: 10,
-                list: 10,
-                format: PlanFormat::Json,
-            },
+            Action::Gc(GcAction::Plan { top: 10, list: 10 }),
         )
         .await;
         assert!(result.is_err());
@@ -3019,49 +3114,41 @@ mod tests {
             .await
             .unwrap();
         assert!(plan.unreachable.counts.objects > 0);
-        let run_gc = |hash: String, vacuum: bool, format: PlanFormat| {
+        let run_gc = |hash: String, vacuum: bool| {
             run(
                 path.clone(),
                 project,
-                Action::Gc {
+                Action::Gc(GcAction::Run {
                     plan_hash: hash,
                     vacuum,
-                    format,
-                },
+                }),
             )
         };
         // A hash that is not the current plan changes nothing.
-        assert!(run_gc("0".repeat(64), false, PlanFormat::Json)
-            .await
-            .is_err());
+        assert!(run_gc("0".repeat(64), false).await.is_err());
         // A missing database is an error and is never created by `gc`.
         let missing = path.with_extension("absent");
         assert!(run(
             missing.clone(),
             project,
-            Action::Gc {
+            Action::Gc(GcAction::Run {
                 plan_hash: plan.plan_hash.clone(),
-                vacuum: false,
-                format: PlanFormat::Json,
-            },
+                vacuum: false
+            }),
         )
         .await
         .is_err());
         assert!(!missing.exists());
         let before = f.repo.storage_usage().await.unwrap();
         assert_eq!(before.objects_used as u64, plan.retained.objects);
-        run_gc(plan.plan_hash.clone(), true, PlanFormat::Text)
-            .await
-            .unwrap();
+        run_gc(plan.plan_hash.clone(), true).await.unwrap();
         let after = f.repo.storage_usage().await.unwrap();
         assert_eq!(
             after.objects_used as u64,
             plan.retained.objects - plan.unreachable.counts.objects
         );
         // Replaying the same reviewed hash is a no-op, in either format.
-        run_gc(plan.plan_hash.clone(), false, PlanFormat::Json)
-            .await
-            .unwrap();
+        run_gc(plan.plan_hash.clone(), false).await.unwrap();
         assert_eq!(f.repo.storage_usage().await.unwrap(), after);
         // The kept state and the branch are intact.
         let kept_file = &f.repo.commit(&head).await.unwrap().commit.files["Report.docx"];
@@ -3082,27 +3169,18 @@ mod tests {
             let matches = command.clone().try_get_matches_from(args).unwrap();
             Action::from_arg_matches(&matches).unwrap()
         };
-        assert!(command.clone().try_get_matches_from(["gc"]).is_err());
+        assert!(command.clone().try_get_matches_from(["gc", "run"]).is_err());
         let hash = "ab".repeat(32);
-        match parse(&["gc", "--plan-hash", &hash]) {
-            Action::Gc {
-                plan_hash,
-                vacuum,
-                format,
-            } => {
+        match parse(&["gc", "run", "--plan-hash", &hash]) {
+            Action::Gc(GcAction::Run { plan_hash, vacuum }) => {
                 assert_eq!(plan_hash, hash);
                 assert!(!vacuum);
-                assert!(matches!(format, PlanFormat::Json));
             }
             _ => panic!("expected gc"),
         }
         assert!(matches!(
-            parse(&["gc", "--plan-hash", &hash, "--vacuum", "--format", "text"]),
-            Action::Gc {
-                vacuum: true,
-                format: PlanFormat::Text,
-                ..
-            }
+            parse(&["gc", "run", "--plan-hash", &hash, "--vacuum"]),
+            Action::Gc(GcAction::Run { vacuum: true, .. })
         ));
     }
 
@@ -3124,6 +3202,7 @@ mod tests {
             message: "merge".into(),
             authored_at_ms: 1_700_000_000_500,
             explain: false,
+            write_template: None,
         }
     }
 
@@ -3158,6 +3237,7 @@ mod tests {
             &Default::default(),
             (1_700_000_000_900, "merge".into()),
             &key,
+            None,
         )
         .await
         .unwrap();
@@ -3661,21 +3741,21 @@ mod tests {
         };
         assert!(command
             .clone()
-            .try_get_matches_from(["horizon-plan"])
+            .try_get_matches_from(["horizon", "plan"])
             .is_err());
         assert!(matches!(
-            parse(&["horizon-plan", "--policy", "p.json"]),
-            Action::HorizonPlan {
+            parse(&["horizon", "plan", "--policy", "p.json"]),
+            Action::Horizon(HorizonAction::Plan {
                 list: 10,
                 as_of_ms: None,
                 out: None,
-                format: PlanFormat::Json,
                 ..
-            }
+            })
         ));
         assert!(matches!(
             parse(&[
-                "horizon-plan",
+                "horizon",
+                "plan",
                 "--policy",
                 "p.json",
                 "--list",
@@ -3683,21 +3763,18 @@ mod tests {
                 "--as-of-ms",
                 "5",
                 "--out",
-                "plan.json",
-                "--format",
-                "text",
+                "plan.json"
             ]),
-            Action::HorizonPlan {
+            Action::Horizon(HorizonAction::Plan {
                 list: 0,
                 as_of_ms: Some(5),
                 out: Some(_),
-                format: PlanFormat::Text,
                 ..
-            }
+            })
         ));
         assert!(command
             .clone()
-            .try_get_matches_from(["horizon-plan", "--policy", "p", "--format", "xml"])
+            .try_get_matches_from(["horizon", "plan", "--policy", "p", "--format", "xml"])
             .is_err());
     }
 
@@ -3748,14 +3825,14 @@ mod tests {
         run(
             path.clone(),
             project,
-            Action::HorizonDraft {
+            Action::Horizon(HorizonAction::Draft {
                 policy: policy.clone(),
                 plan_hash: plan.plan_hash.clone(),
                 as_of_ms: None,
                 created_at_ms: Some(1_791_000_000_000),
                 archive: Some(archive.clone()),
                 out: record.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -3763,25 +3840,27 @@ mod tests {
         run(
             path.clone(),
             project,
-            Action::HorizonSign {
+            Action::Horizon(HorizonAction::Sign {
                 record: record.clone(),
                 key: owner.clone(),
                 role: HorizonRole::Owner,
                 out: signature.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
-        let apply = |key: PathBuf, signatures: Vec<PathBuf>| Action::HorizonApply {
-            policy: policy.clone(),
-            plan_hash: plan.plan_hash.clone(),
-            record: record.clone(),
-            signatures,
-            key: Some(key),
-            role: HorizonRole::Device,
-            as_of_ms: None,
-            archive: Some(archive.clone()),
-            batch: None,
+        let apply = |key: PathBuf, signatures: Vec<PathBuf>| {
+            Action::Horizon(HorizonAction::Apply {
+                policy: policy.clone(),
+                plan_hash: plan.plan_hash.clone(),
+                record: record.clone(),
+                signatures,
+                key: Some(key),
+                role: HorizonRole::Device,
+                as_of_ms: None,
+                archive: Some(archive.clone()),
+                batch: None,
+            })
         };
         // The same key twice is one signer: below the two the policy requires.
         assert!(run(
@@ -3803,10 +3882,14 @@ mod tests {
             f.repo.commit(&plan.sets.released[0]).await,
             Err(engine_core::repository::Error::HistoryPruned { .. })
         ));
-        run(path.clone(), project, Action::HorizonVerify)
-            .await
-            .unwrap();
-        run(path.clone(), project, Action::HorizonShow)
+        run(
+            path.clone(),
+            project,
+            Action::Horizon(HorizonAction::Verify),
+        )
+        .await
+        .unwrap();
+        run(path.clone(), project, Action::Horizon(HorizonAction::Show))
             .await
             .unwrap();
         let shown = f.repo.horizons().await.unwrap();
@@ -3822,22 +3905,22 @@ mod tests {
         run(
             path.clone(),
             project,
-            Action::HorizonArchiveVerify {
+            Action::Horizon(HorizonAction::VerifyArchive {
                 archive: archive.clone(),
                 envelope,
                 required: Some(2),
                 shared: false,
-            },
+            }),
         )
         .await
         .unwrap();
         run(
             path.clone(),
             project,
-            Action::HorizonRehydrate {
+            Action::Horizon(HorizonAction::Rehydrate {
                 sequence: 1,
                 archive,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -3877,24 +3960,19 @@ mod tests {
             )
         };
         let before = snapshot();
-        let plan_args = |out: Option<PathBuf>, format| Action::HorizonPlan {
-            policy: policy.clone(),
-            list: 2,
-            as_of_ms: None,
-            out,
-            format,
+        let plan_args = |out: Option<PathBuf>| {
+            Action::Horizon(HorizonAction::Plan {
+                policy: policy.clone(),
+                list: 2,
+                as_of_ms: None,
+                out,
+            })
         };
-        run(path.clone(), project, plan_args(None, PlanFormat::Text))
+        run(path.clone(), project, plan_args(None)).await.unwrap();
+        let out = dir.join("plan.json");
+        run(path.clone(), project, plan_args(Some(out.clone())))
             .await
             .unwrap();
-        let out = dir.join("plan.json");
-        run(
-            path.clone(),
-            project,
-            plan_args(Some(out.clone()), PlanFormat::Json),
-        )
-        .await
-        .unwrap();
         assert!(snapshot() == before, "planning wrote to the database");
         // The file is the library's canonical plan for the same inputs.
         let expected = f
@@ -3914,13 +3992,9 @@ mod tests {
         assert_eq!(value["commits"]["released"], 3);
         assert_eq!(value["read_only"], true);
         // A second run to the same file refuses and leaves it untouched.
-        assert!(run(
-            path.clone(),
-            project,
-            plan_args(Some(out.clone()), PlanFormat::Json)
-        )
-        .await
-        .is_err());
+        assert!(run(path.clone(), project, plan_args(Some(out.clone())))
+            .await
+            .is_err());
         assert_eq!(std::fs::read(&out).unwrap(), written);
         // An invalid policy lists every problem; a missing one is an error too.
         std::fs::write(
@@ -3928,7 +4002,7 @@ mod tests {
             r#"{"version":1,"id":"cli","tier":"history","window":{},"protect":{"branch_heads":false},"x":1}"#,
         )
         .unwrap();
-        let error = run(path.clone(), project, plan_args(None, PlanFormat::Json))
+        let error = run(path.clone(), project, plan_args(None))
             .await
             .unwrap_err()
             .to_string();
@@ -3940,18 +4014,12 @@ mod tests {
             assert!(error.contains(code), "{error}");
         }
         std::fs::remove_file(&policy).unwrap();
-        assert!(
-            run(path.clone(), project, plan_args(None, PlanFormat::Json))
-                .await
-                .is_err()
-        );
+        assert!(run(path.clone(), project, plan_args(None)).await.is_err());
         // A missing database is an error and is never created.
         let missing = path.with_extension("absent");
-        assert!(
-            run(missing.clone(), project, plan_args(None, PlanFormat::Json))
-                .await
-                .is_err()
-        );
+        assert!(run(missing.clone(), project, plan_args(None))
+            .await
+            .is_err());
         assert!(!missing.exists());
         // A time rule takes the instant from the flag, not from a clock.
         std::fs::write(
@@ -3963,13 +4031,12 @@ mod tests {
         run(
             path.clone(),
             project,
-            Action::HorizonPlan {
+            Action::Horizon(HorizonAction::Plan {
                 policy: policy.clone(),
                 list: 0,
                 as_of_ms: Some(1_700_000_000_000),
                 out: Some(timed_out.clone()),
-                format: PlanFormat::Text,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -3988,24 +4055,16 @@ mod tests {
             Action::from_arg_matches(&matches).unwrap()
         };
         assert!(matches!(
-            parse(&["gc-plan"]),
-            Action::GcPlan {
-                top: 10,
-                list: 10,
-                format: PlanFormat::Json
-            }
+            parse(&["gc", "plan"]),
+            Action::Gc(GcAction::Plan { top: 10, list: 10 })
         ));
         assert!(matches!(
-            parse(&["gc-plan", "--top", "3", "--list", "0", "--format", "text"]),
-            Action::GcPlan {
-                top: 3,
-                list: 0,
-                format: PlanFormat::Text
-            }
+            parse(&["gc", "plan", "--top", "3", "--list", "0"]),
+            Action::Gc(GcAction::Plan { top: 3, list: 0 })
         ));
         assert!(command
             .clone()
-            .try_get_matches_from(["gc-plan", "--format", "xml"])
+            .try_get_matches_from(["gc", "plan", "--format", "xml"])
             .is_err());
     }
 
@@ -4039,11 +4098,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4105,11 +4164,11 @@ mod tests {
         let err = run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4155,11 +4214,11 @@ mod tests {
         let err = run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4208,11 +4267,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c4.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4257,11 +4316,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4273,10 +4332,10 @@ mod tests {
         run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c2.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4317,11 +4376,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4336,10 +4395,10 @@ mod tests {
         let err = run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c1.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4373,11 +4432,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4397,10 +4456,10 @@ mod tests {
         let err = run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c2.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4429,10 +4488,10 @@ mod tests {
         run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c2.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4462,11 +4521,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4489,10 +4548,10 @@ mod tests {
         let err = run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c1.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4525,11 +4584,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4539,10 +4598,10 @@ mod tests {
         let err = run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c1.as_str().to_string(), // wrong head
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4554,10 +4613,10 @@ mod tests {
         let err2 = run(
             f3.path.clone(),
             f3.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c2.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4627,10 +4686,10 @@ mod tests {
         let err = run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: c1.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -4681,11 +4740,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c4.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4694,10 +4753,10 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveVerify {
+            Action::Archive(ArchiveAction::Verify {
                 file: archive_path.clone(),
                 expect_head: c4.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4729,11 +4788,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4815,11 +4874,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_altered.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4888,11 +4947,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_appended.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -4921,11 +4980,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_trunc.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -5192,7 +5251,8 @@ mod tests {
         // 1. Verify clap parsing and dispatch
         let parsed = Cli::try_parse_from([
             "dynodoc",
-            "state-export-verify",
+            "verify",
+            "state-export",
             export_out.to_str().unwrap(),
             "--project",
             &f.project.to_string(),
@@ -5204,12 +5264,15 @@ mod tests {
         .expect("clap parsing state-export-verify");
 
         match parsed.command {
-            Command::StateExportVerify {
-                file,
-                project,
-                expect_commit,
-                path,
-                ..
+            Command::Verify {
+                action:
+                    VerifyAction::StateExport {
+                        file,
+                        project,
+                        expect_commit,
+                        path,
+                        ..
+                    },
             } => {
                 assert_eq!(file, export_out);
                 assert_eq!(project, f.project);
@@ -5222,7 +5285,8 @@ mod tests {
         // 1b. Verify clap parsing with --expect-path alias
         let parsed_alias = Cli::try_parse_from([
             "dynodoc",
-            "state-export-verify",
+            "verify",
+            "state-export",
             export_out.to_str().unwrap(),
             "--project",
             &f.project.to_string(),
@@ -5234,13 +5298,16 @@ mod tests {
         .expect("clap parsing state-export-verify with alias");
         assert!(matches!(
             parsed_alias.command,
-            Command::StateExportVerify { .. }
+            Command::Verify {
+                action: VerifyAction::StateExport { .. }
+            }
         ));
 
         // 1c. Missing required flags fails clap parsing
         assert!(Cli::try_parse_from([
             "dynodoc",
-            "state-export-verify",
+            "verify",
+            "state-export",
             export_out.to_str().unwrap(),
             "--expect-commit",
             c1.as_str(),
@@ -5251,7 +5318,8 @@ mod tests {
 
         assert!(Cli::try_parse_from([
             "dynodoc",
-            "state-export-verify",
+            "verify",
+            "state-export",
             export_out.to_str().unwrap(),
             "--project",
             &f.project.to_string(),
@@ -5262,7 +5330,8 @@ mod tests {
 
         assert!(Cli::try_parse_from([
             "dynodoc",
-            "state-export-verify",
+            "verify",
+            "state-export",
             export_out.to_str().unwrap(),
             "--project",
             &f.project.to_string(),
@@ -5431,11 +5500,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: head.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -5508,11 +5577,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c3.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -5580,11 +5649,11 @@ mod tests {
         let err1 = run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_fail_commit.clone(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -5630,11 +5699,11 @@ mod tests {
         let err2 = run(
             f_b.path.clone(),
             f_b.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: cb1.as_str().to_string(),
                 since: None,
                 out: archive_fail_obj.clone(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -5685,11 +5754,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: archive_out.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -5766,11 +5835,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c3.as_str().to_string(),
                 since: None,
                 out: full_out.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -5794,11 +5863,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c3.as_str().to_string(),
                 since: Some(c1.as_str().to_string()),
                 out: incr_out.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -5899,11 +5968,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: Some(c1.as_str().to_string()),
                 out: empty_out.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -5951,11 +6020,11 @@ mod tests {
         let err1 = run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2_b.as_str().to_string(),
                 since: Some(c2_a.as_str().to_string()),
                 out: disjoint_out.clone(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -5981,11 +6050,11 @@ mod tests {
         let err2 = run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: Some(fake_since.to_string()),
                 out: missing_out.clone(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -6027,11 +6096,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: Some(c1.as_str().to_string()),
                 out: inc_archive.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6043,10 +6112,10 @@ mod tests {
         let err1 = run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: inc_archive.clone(),
                 expect_head: c2.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -6079,10 +6148,10 @@ mod tests {
         let err2 = run(
             absent_path.clone(),
             f1.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: inc_archive.clone(),
                 expect_head: c2.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -6138,11 +6207,11 @@ mod tests {
             run(
                 f1.path.clone(),
                 f1.project,
-                Action::ArchiveExport {
+                Action::Archive(ArchiveAction::Export {
                     head: head.as_str().to_string(),
                     since,
                     out: out.clone(),
-                },
+                }),
             )
             .await
             .unwrap();
@@ -6151,10 +6220,10 @@ mod tests {
         run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: base.clone(),
                 expect_head: c1.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6201,10 +6270,10 @@ mod tests {
         let err = run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: delta.clone(),
                 expect_head: c2.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -6275,11 +6344,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: None,
                 out: base_archive.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6288,11 +6357,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c3.as_str().to_string(),
                 since: Some(c1.as_str().to_string()),
                 out: inc_archive.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6303,10 +6372,10 @@ mod tests {
         run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: base_archive.clone(),
                 expect_head: c1.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6322,10 +6391,10 @@ mod tests {
         run(
             f2.path.clone(),
             f2.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: inc_archive.clone(),
                 expect_head: c3.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6409,11 +6478,11 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c1.as_str().to_string(),
                 since: Some(c1.as_str().to_string()),
                 out: empty_archive.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6422,10 +6491,10 @@ mod tests {
         run(
             f1.path.clone(),
             f1.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: empty_archive.clone(),
                 expect_head: c1.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -6533,10 +6602,10 @@ mod tests {
         let err_import = run(
             absent_target.clone(),
             project_id,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: head.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -6553,10 +6622,10 @@ mod tests {
         let err_import2 = run(
             f_existing.path.clone(),
             f_existing.project,
-            Action::ArchiveImport {
+            Action::Archive(ArchiveAction::Import {
                 file: archive_path.clone(),
                 expect_head: head.as_str().to_string(),
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -6701,8 +6770,7 @@ mod tests {
                 commit: None,
                 limit: None,
                 cursor: None,
-                all: false,
-                json: false
+                all: false
             }
         ));
         assert!(matches!(
@@ -6711,29 +6779,23 @@ mod tests {
                 commit: Some(commit),
                 limit: None,
                 cursor: None,
-                all: false,
-                json: false
+                all: false
             } if commit == "abc"
         ));
         assert!(matches!(
-            parse(&[
-                "log",
-                "abc",
-                "--limit",
-                "25",
-                "--cursor",
-                "def",
-                "--all",
-                "--json"
-            ]),
+            parse(&["log", "abc", "--limit", "25", "--cursor", "def", "--all"]),
             Action::Log {
                 commit: Some(commit),
                 limit: Some(25),
                 cursor: Some(cur),
-                all: true,
-                json: true
+                all: true
             } if commit == "abc" && cur == "def"
         ));
+        let full_cli = Cli::try_parse_from([
+            "dynodoc", "repo", "log", "abc", "--limit", "25", "--cursor", "def", "--all", "--json",
+        ])
+        .unwrap();
+        assert!(full_cli.json);
     }
 
     #[tokio::test]
@@ -6765,7 +6827,6 @@ mod tests {
                 limit: None,
                 cursor: None,
                 all: false,
-                json: true,
             },
         )
         .await
@@ -6794,7 +6855,6 @@ mod tests {
                 limit: None,
                 cursor: None,
                 all: false,
-                json: true,
             },
         )
         .await;
@@ -6835,7 +6895,6 @@ mod tests {
                     limit: None,
                     cursor: None,
                     all: false,
-                    json: true,
                 },
             )
             .await
@@ -6875,7 +6934,6 @@ mod tests {
                 limit: None,
                 cursor: None,
                 all: false,
-                json: true,
             },
         )
         .await;
@@ -7014,7 +7072,6 @@ mod tests {
                 limit: Some(2),
                 cursor: None,
                 all: false,
-                json: true,
             },
         )
         .await
@@ -7052,11 +7109,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -7085,14 +7142,14 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveRecoveryPreflight {
+            Action::Archive(ArchiveAction::RecoveryPreflight {
                 file: archive_path.clone(),
                 kind: RecoveryKind::CherryPick,
                 source: c2.as_str().to_string(),
                 onto: None,
                 branch: "main".to_string(),
                 mainline: None,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -7122,11 +7179,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -7158,14 +7215,14 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveRecoveryPreflight {
+            Action::Archive(ArchiveAction::RecoveryPreflight {
                 file: archive_path.clone(),
                 kind: RecoveryKind::CherryPick,
                 source: c2.as_str().to_string(),
                 onto: None,
                 branch: "main".to_string(),
                 mainline: None,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -7224,14 +7281,14 @@ mod tests {
         let err = run(
             f.path.clone(),
             f.project,
-            Action::ArchiveRecoveryPreflight {
+            Action::Archive(ArchiveAction::RecoveryPreflight {
                 file: archive_path.clone(),
                 kind: RecoveryKind::CherryPick,
                 source: source_addr.as_str().to_string(),
                 onto: None,
                 branch: "main".to_string(),
                 mainline: None,
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -7273,11 +7330,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -7296,14 +7353,14 @@ mod tests {
         run(
             path.clone(),
             project,
-            Action::ArchiveRecoveryPreflight {
+            Action::Archive(ArchiveAction::RecoveryPreflight {
                 file: archive_path.clone(),
                 kind: RecoveryKind::Revert,
                 source: c2.as_str().to_string(),
                 onto: None,
                 branch: "main".to_string(),
                 mainline: None,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -7348,7 +7405,6 @@ mod tests {
                 path_b: None,
                 path: Some("doc.docx".to_string()),
                 archive: None,
-                json: true,
             },
         )
         .await
@@ -7401,7 +7457,6 @@ mod tests {
                 path_b: Some("doc.docx".to_string()),
                 path: None,
                 archive: None,
-                json: false,
             },
         )
         .await
@@ -7523,7 +7578,6 @@ mod tests {
                 path_b: Some("doc.docx".to_string()),
                 path: None,
                 archive: None,
-                json: true,
             },
         )
         .await
@@ -7552,11 +7606,11 @@ mod tests {
         run(
             f.path.clone(),
             f.project,
-            Action::ArchiveExport {
+            Action::Archive(ArchiveAction::Export {
                 head: c2.as_str().to_string(),
                 since: None,
                 out: archive_path.clone(),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -7573,7 +7627,6 @@ mod tests {
                 path_b: None,
                 path: Some("doc.docx".to_string()),
                 archive: Some(archive_path.clone()),
-                json: true,
             },
         )
         .await
@@ -7601,7 +7654,6 @@ mod tests {
                 path_b: None,
                 path: Some("doc.docx".to_string()),
                 archive: None,
-                json: false,
             },
         )
         .await
@@ -7889,13 +7941,15 @@ mod tests {
         assert_eq!(read_sep.authority_epoch, 3);
         assert_eq!(read_sep.issued_at_ms, 1700000000000);
 
-        // 9. Clap parsing verification for state-export-attest and state-export-verify
+        // 9. Clap parsing verification for attest-state and verify state-export
         let parsed_attest = Cli::try_parse_from([
             "dynodoc",
-            "state-export-attest",
-            separate_out.to_str().unwrap(),
+            "repo",
             "--project",
             &f.project.to_string(),
+            "attest-state",
+            "--state",
+            separate_out.to_str().unwrap(),
             "--commit",
             c1.as_str(),
             "--epoch",
@@ -7903,15 +7957,19 @@ mod tests {
             "--key",
             key_path.to_str().unwrap(),
         ])
-        .expect("clap parsing state-export-attest");
+        .expect("clap parsing repo attest-state");
         assert!(matches!(
             parsed_attest.command,
-            Command::StateExportAttest { .. }
+            Command::Repo {
+                action: Action::AttestState { .. },
+                ..
+            }
         ));
 
         let parsed_verify = Cli::try_parse_from([
             "dynodoc",
-            "state-export-verify",
+            "verify",
+            "state-export",
             export_out.to_str().unwrap(),
             "--project",
             &f.project.to_string(),
@@ -7927,7 +7985,9 @@ mod tests {
         .expect("clap parsing state-export-verify with attestation options");
         assert!(matches!(
             parsed_verify.command,
-            Command::StateExportVerify { .. }
+            Command::Verify {
+                action: VerifyAction::StateExport { .. }
+            }
         ));
 
         // 10. Clean up

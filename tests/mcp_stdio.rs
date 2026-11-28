@@ -1,4 +1,4 @@
-//! The real `engine-cli mcp` process over its pipes: the handshake and tool list work,
+//! The real `dynodoc mcp` process over its pipes: the handshake and tool list work,
 //! standard output carries protocol messages and nothing else even with every log level
 //! on and hostile lines on standard input, logs and failures go to standard error, and a
 //! launch that cannot work fails before it serves. No network is used: the configured API
@@ -46,7 +46,7 @@ fn setup() -> Setup {
     let dir = scratch();
     let key = dir.join("agent.der");
     let output = Command::new(exe())
-        .args(["device", "keygen", "--out"])
+        .args(["device", "keygen", "--plain", "--i-understand", "--out"])
         .arg(&key)
         .stdin(Stdio::null())
         .env("RUST_LOG", "off")
@@ -82,12 +82,7 @@ fn mcp(s: &Setup, extra: &[&str]) -> Command {
         .arg("mcp")
         .arg("--remote")
         .arg(&s.remote)
-        .args([
-            "--project",
-            PROJECT,
-            "--allow-loopback-http",
-            "--device-key",
-        ])
+        .args(["--project", PROJECT, "--allow-loopback-http", "--key"])
         .arg(&s.key)
         .args(extra)
         .env_remove("DYNODOC_KEY_PASSPHRASE_FILE")
@@ -225,7 +220,7 @@ fn a_launch_that_cannot_work_fails_before_serving_and_says_why_on_stderr() {
                 "--remote",
             ])
             .arg(remote)
-            .arg("--device-key")
+            .arg("--key")
             .arg(key)
             .env("RUST_LOG", "trace");
         command
@@ -274,7 +269,7 @@ fn help_lists_the_options_and_the_whole_cli_still_starts() {
     for flag in [
         "--remote",
         "--project",
-        "--device-key",
+        "--key",
         "--allow-loopback-http",
         "--write",
     ] {

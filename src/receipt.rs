@@ -44,7 +44,11 @@ pub enum Action {
     /// Read the saved pin and local revocation state.
     Show,
     /// Permanently revoke this local pin; receipt retries cannot revive it.
-    Revoke,
+    Revoke {
+        /// Confirm permanent local pin revocation without prompting.
+        #[arg(long)]
+        confirm_revoke: bool,
+    },
     /// Sign a key transition at the current pin using both old and new keys.
     SignRotation { old_key: PathBuf, new_key: PathBuf },
     /// Accept a dual-signed transition and the next receipt in one transaction.
@@ -54,13 +58,16 @@ pub enum Action {
     },
 }
 fn read(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context as _;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    std::fs::File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(
         bytes.len() <= limit,
-        "receipt input exceeds command byte limit"
+        "receipt input {} exceeds {limit}-byte limit",
+        path.display()
     );
     Ok(bytes)
 }
@@ -220,7 +227,29 @@ pub async fn run(path: PathBuf, scope: Scope, action: Action) -> anyhow::Result<
                         serde_json::json!({"statements": journal.statements().await?})
                     }
                     Action::Show => serde_json::to_value(journal.pin(&scope).await?)?,
-                    Action::Revoke => serde_json::to_value(journal.revoke(&scope).await?)?,
+                    Action::Revoke { confirm_revoke } => {
+                        if !confirm_revoke {
+                            use std::io::{BufRead, IsTerminal, Write};
+                            anyhow::ensure!(
+                                std::io::stdin().is_terminal(),
+                                "refusing to permanently revoke local receipt pin without --confirm-revoke"
+                            );
+                            eprint!(
+                                "Permanently revoke local receipt pin for branch '{}'? Receipt retries cannot revive it. [y/N]: ",
+                                scope.branch
+                            );
+                            let _ = std::io::stderr().flush();
+                            let mut answer = String::new();
+                            std::io::stdin().lock().read_line(&mut answer)?;
+                            let trimmed = answer.trim();
+                            anyhow::ensure!(
+                                trimmed.eq_ignore_ascii_case("y")
+                                    || trimmed.eq_ignore_ascii_case("yes"),
+                                "revocation cancelled by user"
+                            );
+                        }
+                        serde_json::to_value(journal.revoke(&scope).await?)?
+                    }
                     Action::SignRotation { old_key, new_key } => {
                         let pin = journal
                             .pin(&scope)

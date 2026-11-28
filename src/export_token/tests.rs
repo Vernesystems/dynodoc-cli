@@ -36,18 +36,18 @@ async fn account_and_device_confusion_rejected() {
     // 1. Device key file argument is rejected explicitly
     let key_file = tmp.join("device.key");
     std::fs::write(&key_file, b"secret").unwrap();
+    let account_token_file = tmp.join("account_token");
+    std::fs::write(&account_token_file, "account-token").unwrap();
 
     let opts_device_key = Options {
-        url: Some("http://127.0.0.1:5548/".into()),
-        remote: None,
-        token_file: None,
-        token: Some("account-token".into()),
-        device_key: Some(key_file),
+        remote: "http://127.0.0.1:5548/".into(),
+        token_file: Some(account_token_file),
+        token_stdin: false,
+        key: Some(key_file),
         allow_loopback_http: true,
         action: Action::Status {
             document: dummy_doc,
             export_id: Uuid::new_v4(),
-            json: true,
         },
     };
     let err = run(opts_device_key).await.unwrap_err();
@@ -57,18 +57,18 @@ async fn account_and_device_confusion_rejected() {
         "got: {err}"
     );
 
-    // 2. Project-device token string passed in --token is rejected
+    // 2. Project-device token in --token-file is rejected
+    let device_token_file = tmp.join("device_token");
+    std::fs::write(&device_token_file, fake_device_token()).unwrap();
     let opts_device_token = Options {
-        url: Some("http://127.0.0.1:5548/".into()),
-        remote: None,
-        token_file: None,
-        token: Some(fake_device_token()),
-        device_key: None,
+        remote: "http://127.0.0.1:5548/".into(),
+        token_file: Some(device_token_file),
+        token_stdin: false,
+        key: None,
         allow_loopback_http: true,
         action: Action::Status {
             document: dummy_doc,
             export_id: Uuid::new_v4(),
-            json: true,
         },
     };
     let err2 = run(opts_device_token).await.unwrap_err();
@@ -80,16 +80,14 @@ async fn account_and_device_confusion_rejected() {
 
     // 3. No token provided
     let opts_no_token = Options {
-        url: Some("http://127.0.0.1:5548/".into()),
-        remote: None,
+        remote: "http://127.0.0.1:5548/".into(),
         token_file: None,
-        token: None,
-        device_key: None,
+        token_stdin: false,
+        key: None,
         allow_loopback_http: true,
         action: Action::Status {
             document: dummy_doc,
             export_id: Uuid::new_v4(),
-            json: true,
         },
     };
     let err3 = run(opts_no_token).await.unwrap_err();
@@ -106,13 +104,18 @@ async fn existing_output_refusal_before_network() {
     let tmp = scratch_dir();
     let carrier_file = tmp.join("carrier.json");
     std::fs::write(&carrier_file, b"pre-existing content").unwrap();
+    let tok_file = tmp.join("tok");
+    std::fs::write(
+        &tok_file,
+        "v4.local.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    )
+    .unwrap();
 
     let opts = Options {
-        url: Some("http://127.0.0.1:5548/".into()),
-        remote: None,
-        token_file: None,
-        token: Some("v4.local.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
-        device_key: None,
+        remote: "http://127.0.0.1:5548/".into(),
+        token_file: Some(tok_file),
+        token_stdin: false,
+        key: None,
         allow_loopback_http: true,
         action: Action::Mint {
             document: Uuid::new_v4(),
@@ -213,12 +216,14 @@ async fn mock_http_mint_status_resolve_and_revoke_roundtrip() {
     let carrier_out = tmp.join("carrier.json");
     let token = "v4.local.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string();
 
+    let tok_file = tmp.join("tok");
+    std::fs::write(&tok_file, &token).unwrap();
+
     run(Options {
-        url: Some(url.clone()),
-        remote: None,
-        token_file: None,
-        token: Some(token.clone()),
-        device_key: None,
+        remote: url.clone(),
+        token_file: Some(tok_file.clone()),
+        token_stdin: false,
+        key: None,
         allow_loopback_http: true,
         action: Action::Mint {
             document: doc_id,
@@ -249,27 +254,24 @@ async fn mock_http_mint_status_resolve_and_revoke_roundtrip() {
     }
 
     run(Options {
-        url: Some(url.clone()),
-        remote: None,
-        token_file: None,
-        token: Some(token.clone()),
-        device_key: None,
+        remote: url.clone(),
+        token_file: Some(tok_file.clone()),
+        token_stdin: false,
+        key: None,
         allow_loopback_http: true,
         action: Action::Status {
             document: doc_id,
             export_id,
-            json: true,
         },
     })
     .await
     .unwrap();
 
     run(Options {
-        url: Some(url.clone()),
-        remote: None,
-        token_file: None,
-        token: Some(token.clone()),
-        device_key: None,
+        remote: url.clone(),
+        token_file: Some(tok_file.clone()),
+        token_stdin: false,
+        key: None,
         allow_loopback_http: true,
         action: Action::Resolve {
             document: doc_id,
@@ -277,23 +279,21 @@ async fn mock_http_mint_status_resolve_and_revoke_roundtrip() {
             export_id: None,
             tokens: vec![],
             legacy_ids: vec![],
-            json: true,
         },
     })
     .await
     .unwrap();
 
     run(Options {
-        url: Some(url),
-        remote: None,
-        token_file: None,
-        token: Some(token),
-        device_key: None,
+        remote: url,
+        token_file: Some(tok_file),
+        token_stdin: false,
+        key: None,
         allow_loopback_http: true,
         action: Action::Revoke {
             document: doc_id,
             export_id,
-            json: true,
+            yes: true,
         },
     })
     .await

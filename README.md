@@ -10,24 +10,44 @@ a semantic version-control system for structured documents, spreadsheets, and pr
 Server/database operator commands (`migrate`, `grant-runtime`, `auth`, `kms`, `verify`,
 `openapi`) live separately in `engine-admin` inside [dynodoc-engine](https://github.com/Vernesystems/dynodoc-engine).
 
+## Quickstart
+
+```sh
+# 1. Generate an encrypted signing key (protected by passphrase or --keystore)
+dynodoc device keygen --out ~/.config/dynodoc/keys/device.key
+
+# 2. Initialize a local repository (.dynodoc/repo.sqlite)
+dynodoc repo init
+
+# 3. View local history
+dynodoc repo log
+
+# 4. Plan and push synced history to a remote Dynodoc server
+dynodoc sync plan main --remote remote.json --key ~/.config/dynodoc/keys/device.key --out plan.json
+dynodoc sync push --plan plan.json
+
+# 5. Configure and verify your AI assistant MCP connection
+dynodoc mcp setup claude-code
+dynodoc mcp doctor
+```
+
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `dynodoc repo` / `repository` | Durable local SQLite project history, commits, branches, merges, and recovery |
-| `dynodoc sync` | Selected-history push/fetch/pull/release against a Dynodoc server |
-| `dynodoc mcp` | Read-only (by default) MCP server over stdio for Claude Code / Claude Desktop |
-| `dynodoc device` | Ed25519 signing key generation, encrypted key containers (`dynodoc-key-v1/v2`), OS keystore & PKCS#11 |
+| `dynodoc repo` | Durable local SQLite history, branches, merges, `archive`, `horizon`, `gc`, and `plumbing` |
+| `dynodoc sync` | Selected-history `plan`, `push`, `fetch`, `pull`, `compare`, `log`, and `release` against a server |
+| `dynodoc mcp` | MCP server over stdio (7 read tools by default; 10 with `--write`), plus `setup` and `doctor` |
+| `dynodoc device` | Encrypted Ed25519 signing keys (`dynodoc-key-v2`), `protect`, `rotate`, OS keystore & PKCS#11 |
 | `dynodoc e2ee` / `escrow` | Encrypted project keys, members, epochs, recovery, and offline Shamir escrow |
 | `dynodoc receipt` | Local client trust journal and signed ref-receipt verification |
 | `dynodoc export-token` | Mint, inspect, resolve, and revoke per-export node identity tokens |
-| `dynodoc transparency` | Offline transparency bundle and anchor verification |
-| `dynodoc historical-diff` | Compare file revisions across commits or `.dynoarc` archives without extracting |
-| `dynodoc archive-verify` | Offline verification of `.dynoarc` history archives |
-| `dynodoc state-export-verify` / `state-export-attest` | Verify and sign normalized state exports and `.dynoattest` provenance files |
+| `dynodoc verify` | Offline verification of `.dynoarc` archives, state exports (`.dynoattest`), and transparency bundles |
+| `dynodoc transparency` | Offline transparency bundle verification and checkpoint journal exchange |
 
-Environment variable defaults when flags are omitted: `DYNODOC_REPO`, `DYNODOC_PROJECT`,
-`DYNODOC_REMOTE`, `DYNODOC_JOURNAL`, `DYNODOC_BRANCH`, `DYNODOC_KEY`, `DYNODOC_KEY_PASSPHRASE_FILE`.
+Defaults resolve in order: **CLI flag > `DYNODOC_*` env var > `.dynodoc/config.toml` > `~/.config/dynodoc/config.toml` > built-in defaults** (`DYNODOC_REPO`, `DYNODOC_PROJECT`, `DYNODOC_REMOTE`, `DYNODOC_JOURNAL`, `DYNODOC_BRANCH`, `DYNODOC_KEY`, `DYNODOC_KEY_PASSPHRASE_FILE`).
+
+Pass `--json` globally for machine-readable JSON output or `-v` / `-q` to control diagnostic logs.
 
 ## Installation & local build
 

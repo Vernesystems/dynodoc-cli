@@ -66,7 +66,6 @@ fn keygen(key: &Path, pass: &Path) -> String {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(key),
             "--passphrase-file",
@@ -142,7 +141,6 @@ fn an_existing_key_is_never_overwritten_not_even_under_another_letter_case() {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(&variant),
             "--passphrase-file",

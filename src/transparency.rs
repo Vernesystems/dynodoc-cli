@@ -29,7 +29,7 @@ pub enum Action {
         bundle: PathBuf,
         #[arg(long)]
         policy: PathBuf,
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_JOURNAL")]
         journal: PathBuf,
         /// Exit non-zero below this level.
         #[arg(long, value_enum)]
@@ -37,7 +37,7 @@ pub enum Action {
     },
     /// Write the newest checkpoint the journal holds for --origin (air-gapped exchange).
     ExportCheckpoint {
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_JOURNAL")]
         journal: PathBuf,
         #[arg(long)]
         origin: String,
@@ -50,7 +50,7 @@ pub enum Action {
         file: PathBuf,
         #[arg(long)]
         policy: PathBuf,
-        #[arg(long)]
+        #[arg(long, env = "DYNODOC_JOURNAL")]
         journal: PathBuf,
     },
 }
@@ -100,10 +100,12 @@ pub async fn run(action: Action) -> anyhow::Result<()> {
             let root: [u8; 32] = hex::decode(value["root"].as_str().unwrap_or_default())
                 .ok()
                 .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| anyhow!("proof root"))?;
-            let interval = value["interval"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("proof interval"))?;
+                .ok_or_else(|| {
+                    anyhow!("anchor proof JSON missing or malformed 64-hex 'root' field")
+                })?;
+            let interval = value["interval"].as_u64().ok_or_else(|| {
+                anyhow!("anchor proof JSON missing unsigned integer 'interval' field")
+            })?;
             anchor::verify(&head, &root).map_err(|e| anyhow!("head proof: {e}"))?;
             let bundle = InclusionBundle::from_json(&read(&bundle, 256 * 1024)?)?;
             let expected = engine_core::transparency::Leaf::EventHeads {

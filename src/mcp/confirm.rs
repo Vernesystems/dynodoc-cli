@@ -68,7 +68,7 @@ pub fn default_file() -> Option<PathBuf> {
     Some(base.join(APP_ID).join(FILE_NAME))
 }
 
-/// The confirmation sink of `engine-cli mcp --write`.
+/// The confirmation sink of `dynodoc mcp --write`.
 pub struct Confirmer {
     pub project: Uuid,
     /// The desktop app's announcement; `None` asks in a native dialog only.
@@ -350,19 +350,47 @@ mod native {
     /// Ask in a native dialog; `false` unless the person chose Approve.
     #[cfg(windows)]
     pub async fn ask(text: &str) -> bool {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
-            MB_YESNO,
+            FindWindowW, MessageBoxW, PostMessageW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
+            MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, WM_CLOSE,
+        };
+        const MAX_WINDOWS_DIALOG_CHARS: usize = 1500;
+        let truncated = if text.chars().count() > MAX_WINDOWS_DIALOG_CHARS {
+            let prefix: String = text.chars().take(MAX_WINDOWS_DIALOG_CHARS).collect();
+            format!(
+                "{prefix}\n\n... [truncated; open the Dynodoc desktop app to view the full diff]"
+            )
+        } else {
+            text.to_string()
         };
         let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         let body = wide(&format!(
-            "{text}\n\nYes approves this write. No declines it."
+            "{truncated}\n\nYes approves this write. No declines it."
         ));
-        let title = wide("Dynodoc: approve an AI agent's write?");
-        // shortcut: a box still open when the wait ends stays on screen and its answer is
-        // ignored (the write was already declined); close it from here if people find that
-        // confusing.
+        let title_str = "Dynodoc: approve an AI agent's write?";
+        let title = wide(title_str);
+        let title_watchdog = wide(title_str);
         tokio::task::spawn_blocking(move || {
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let done_bg = done.clone();
+            let _watchdog = std::thread::spawn(move || {
+                let (lock, cvar) = &*done_bg;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, timed_out) = cvar
+                    .wait_timeout_while(guard, Duration::from_secs(115), |finished| !*finished)
+                    .unwrap_or_else(|e| e.into_inner());
+                if timed_out.timed_out() && !*guard {
+                    // SAFETY: null class name, NUL-terminated UTF-16 title; closes our dialog on timeout.
+                    let hwnd = unsafe { FindWindowW(std::ptr::null(), title_watchdog.as_ptr()) };
+                    if !hwnd.is_null() {
+                        unsafe {
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                    }
+                }
+            });
             // SAFETY: both buffers are NUL-terminated UTF-16 that outlive the call; no owner window.
             let answer = unsafe {
                 MessageBoxW(
@@ -372,6 +400,12 @@ mod native {
                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
                 )
             };
+            {
+                let (lock, cvar) = &*done;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *finished = true;
+                cvar.notify_all();
+            }
             answer == IDYES
         })
         .await
@@ -400,9 +434,7 @@ mod native {
 
     #[cfg(all(not(windows), not(target_os = "macos")))]
     pub async fn ask(text: &str) -> bool {
-        // shortcut: zenity only (GNOME and most desktops ship it); add kdialog if KDE-only
-        // users ask.
-        let status = tokio::process::Command::new("zenity")
+        let zenity = tokio::process::Command::new("zenity")
             .args([
                 "--question",
                 "--no-markup",
@@ -417,10 +449,41 @@ mod native {
             .kill_on_drop(true)
             .status()
             .await;
-        match status {
-            Ok(status) => status.success(),
+        match zenity {
+            Ok(status) => return status.success(),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(%err, "zenity failed; declining MCP write");
+                return false;
+            }
+            Err(_) => {}
+        }
+        let kdialog = tokio::time::timeout(
+            std::time::Duration::from_secs(115),
+            tokio::process::Command::new("kdialog")
+                .args([
+                    "--title",
+                    "Dynodoc",
+                    "--yes-label",
+                    "Approve",
+                    "--no-label",
+                    "Decline",
+                    "--warningyesno",
+                    text,
+                ])
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await;
+        match kdialog {
+            Ok(Ok(status)) => status.success(),
+            Ok(Err(_)) => {
+                tracing::warn!(
+                    "no desktop app, zenity, or kdialog found (install zenity or kdialog to approve MCP writes): write declined"
+                );
+                false
+            }
             Err(_) => {
-                tracing::warn!("no desktop app and no zenity: the write is declined");
+                tracing::warn!("kdialog timed out after 115s: write declined");
                 false
             }
         }

@@ -19,27 +19,21 @@ use uuid::Uuid;
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Create a new Ed25519 signing key and print its public key. Never overwrites
-    /// a file. The file is the long-lived credential for `sync --device-key`: it is
-    /// created readable by you only (mode 0600; on Windows an access list with just
-    /// your account, verified) and creation fails if that cannot be applied unless
-    /// `--allow-insecure-key-file` is passed. Without `--encrypt` it is an
-    /// unencrypted DER PKCS#8 file. Enroll it in your profile, then grant it the
-    /// projects it may use.
+    /// Create a new encrypted Ed25519 signing key (`dynodoc-key-v2` by default) and print its
+    /// public key to stdout. Never overwrites an existing file.
     Keygen {
+        /// Output path (defaults to `~/.config/dynodoc/keys/device.key`).
         #[arg(long)]
-        out: PathBuf,
-        /// Encrypt the key file (dynodoc-key-v2: the signing key and a separate, random
-        /// device encryption key for encrypted projects). The passphrase comes from
-        /// --passphrase-file, DYNODOC_KEY_PASSPHRASE_FILE or a hidden prompt (asked
-        /// twice); it is never accepted as an argument.
-        #[arg(long)]
-        encrypt: bool,
-        /// With --encrypt: do not use a passphrase. A random secret is generated and
-        /// held by the operating system (Windows DPAPI, macOS Keychain, Linux Secret
-        /// Service through secret-tool). The file then opens only for that OS account.
-        #[arg(long, requires = "encrypt")]
+        out: Option<PathBuf>,
+        /// Store the wrapping secret in the OS keystore (Windows DPAPI, macOS Keychain, Linux Secret Service) instead of a passphrase.
+        #[arg(long, conflicts_with = "plain")]
         keystore: bool,
+        /// Write an unencrypted DER PKCS#8 private key (requires --i-understand).
+        #[arg(long, requires = "i_understand")]
+        plain: bool,
+        /// Confirms you intentionally want an unencrypted private key on disk.
+        #[arg(long)]
+        i_understand: bool,
     },
     /// Display the public key to enroll through your authenticated profile.
     PublicKey { key: PathBuf },
@@ -55,45 +49,21 @@ pub enum Action {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Encrypt an existing unencrypted key file. Replaces the file atomically with
-    /// the same owner-only protection, or writes a new file with --out (never
-    /// overwriting one). The key and its public key do not change, so an enrolled
-    /// key stays enrolled. Old plaintext disk blocks are not erased: if the key may
-    /// have been copied, generate and enroll a new one instead.
+    /// Encrypt a plain key file or idempotently upgrade/rewrap an encrypted key (`dynodoc-key-v2`, Argon2id).
+    ///
+    /// Replaces the file atomically with owner-only protection, or writes a new file with --out.
+    /// Both the signing and encryption public keys stay unchanged, so an enrolled key stays enrolled.
     Protect {
         key: PathBuf,
-        /// Write the encrypted copy here and leave KEY untouched.
+        /// Write the protected/upgraded copy here and leave KEY untouched.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Use an OS-held secret instead of a passphrase (see keygen --keystore).
+        /// Use an OS-held secret instead of a passphrase (see `keygen --keystore`).
         #[arg(long)]
         keystore: bool,
     },
-    /// Re-encrypt a passphrase-protected key file with the current key derivation
-    /// (Argon2id), for example one written before it existed. The new passphrase
-    /// comes from the same sources as the current one, so with --passphrase-file the
-    /// passphrase stays the same. The key never touches the disk unencrypted, and
-    /// the public key does not change.
-    Rewrap {
-        key: PathBuf,
-        /// Write the re-encrypted copy here and leave KEY untouched.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Give a dynodoc-key-v1 file a separate encryption key: rewrite it as
-    /// dynodoc-key-v2 under the same passphrase or OS key store. Both public keys stay
-    /// the same (the encryption key it derived from the signing key is carried over), so
-    /// nothing needs enrolling again; from then on each key can be rotated alone.
-    UpgradeKey {
-        key: PathBuf,
-        /// Write the upgraded copy here and leave KEY untouched.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
     /// Replace one key of a dynodoc-key-v2 file and keep the other, under the same
-    /// passphrase. Written to a new file: keep KEY until the new key is enrolled (a new
-    /// signing key: `device prove`; a new encryption key: `e2ee enroll`) and each
-    /// encrypted project has added it.
+    /// passphrase. Written to a new file: keep KEY until the new key is enrolled.
     Rotate {
         key: PathBuf,
         #[arg(long, value_enum)]
@@ -225,7 +195,7 @@ fn keygen(
     Ok(public)
 }
 
-/// Encrypt an existing plain key file (in place, or into a new `out`).
+/// Encrypt a plain key file or idempotently upgrade/rewrap an encrypted container to `dynodoc-key-v2` (Argon2id).
 fn protect(
     path: &Path,
     out: Option<&Path>,
@@ -233,11 +203,65 @@ fn protect(
     sources: &Sources,
 ) -> anyhow::Result<String> {
     let bytes = Secret::new(crate::signing::read_key_file(path)?);
-    anyhow::ensure!(
-        !keyfile::is_container(bytes.as_bytes()),
-        "{} is already encrypted",
-        path.display()
-    );
+    if keyfile::is_container(bytes.as_bytes()) {
+        let parsed = keyfile::Container::parse(bytes.as_bytes())?;
+        let public = parsed.public_key().to_owned();
+        let existing_binding = parsed.keystore().cloned();
+        let secret = crate::signing::wrapping_secret(&parsed, path, sources)?;
+        let (pkcs8, encryption) = parsed.open_keys(secret.as_bytes())?;
+        let encryption = match encryption {
+            Some(enc) => enc,
+            None => derived_encryption_key(pkcs8.as_bytes())?,
+        };
+        let replacement = match out {
+            Some(_) => None,
+            None => {
+                let replacement = crate::private_file::Replacement::prepare(path)?;
+                replacement.keep_mode_of(path);
+                Some(replacement)
+            }
+        };
+        let (sealed, external) = if let Some(target_provider) = provider {
+            container(
+                pkcs8.as_bytes(),
+                Some(encryption.as_bytes()),
+                Some(target_provider),
+                sources,
+                &path.display().to_string(),
+            )?
+        } else if let Some(binding) = existing_binding {
+            (
+                keyfile::seal_keys(
+                    pkcs8.as_bytes(),
+                    Some(encryption.as_bytes()),
+                    secret.as_bytes(),
+                    Some(binding),
+                )?,
+                None,
+            )
+        } else {
+            container(
+                pkcs8.as_bytes(),
+                Some(encryption.as_bytes()),
+                None,
+                sources,
+                &path.display().to_string(),
+            )?
+        };
+        let written = match (out, replacement) {
+            (Some(out), _) => crate::private_file::write_new(out, &sealed),
+            (None, Some(replacement)) => replacement.commit(&sealed),
+            (None, None) => unreachable!("in-place protection always has a replacement"),
+        };
+        if let Err(error) = written {
+            if let Some(provider) = external {
+                let _ = keystore::forget(provider, &public);
+            }
+            return Err(error);
+        }
+        return Ok(public);
+    }
+
     let public = keyfile::public_key_of(bytes.as_bytes())?;
     // Prepared before the secret is chosen: permission problems surface while the
     // original is still the only copy.
@@ -270,47 +294,6 @@ fn protect(
     Ok(public)
 }
 
-/// Re-encrypt a passphrase-protected key file under the current key derivation
-/// (in place, or into a new `out`).
-fn rewrap(path: &Path, out: Option<&Path>, sources: &Sources) -> anyhow::Result<String> {
-    let bytes = crate::signing::read_key_file(path)?;
-    anyhow::ensure!(
-        keyfile::is_container(&bytes),
-        "{} is not an encrypted key file",
-        path.display()
-    );
-    let parsed = keyfile::Container::parse(&bytes)?;
-    anyhow::ensure!(
-        parsed.keystore().is_none(),
-        "{} is bound to an operating-system key store; it has no passphrase to rewrap",
-        path.display()
-    );
-    let secret = crate::signing::wrapping_secret(&parsed, path, sources)?;
-    let (pkcs8, encryption) = parsed.open_keys(secret.as_bytes())?;
-    let public = parsed.public_key().to_owned();
-    let replacement = match out {
-        Some(_) => None,
-        None => {
-            let replacement = crate::private_file::Replacement::prepare(path)?;
-            replacement.keep_mode_of(path);
-            Some(replacement)
-        }
-    };
-    let (encrypted, _) = container(
-        pkcs8.as_bytes(),
-        encryption.as_ref().map(Secret::as_bytes),
-        None,
-        sources,
-        &path.display().to_string(),
-    )?;
-    match (out, replacement) {
-        (Some(out), _) => crate::private_file::write_new(out, &encrypted)?,
-        (None, Some(replacement)) => replacement.commit(&encrypted)?,
-        (None, None) => unreachable!("in-place rewrap always has a replacement"),
-    }
-    Ok(public)
-}
-
 /// Rewrite an encrypted key file as dynodoc-key-v2 under the same passphrase or key-store
 /// secret, with the keys `change` makes of its signing key and encryption key (None in a v1
 /// file). In place, or into a new `out`. Returns the signing and encryption public keys.
@@ -323,7 +306,8 @@ fn rekey(
     let bytes = crate::signing::read_key_file(path)?;
     anyhow::ensure!(
         keyfile::is_container(&bytes),
-        "{} is not an encrypted key file (encrypt it with `device protect`)",
+        "{} is not an encrypted key file (encrypt it with `dynodoc device protect {}`)",
+        path.display(),
         path.display()
     );
     let parsed = keyfile::Container::parse(&bytes)?;
@@ -378,19 +362,6 @@ fn rekey(
     ))
 }
 
-/// dynodoc-key-v1 to v2, both keys unchanged.
-fn upgrade(path: &Path, out: Option<&Path>, sources: &Sources) -> anyhow::Result<(String, String)> {
-    rekey(path, out, sources, |pkcs8, encryption| {
-        anyhow::ensure!(
-            encryption.is_none(),
-            "{} is already a dynodoc-key-v2 file",
-            path.display()
-        );
-        let derived = derived_encryption_key(pkcs8.as_bytes())?;
-        Ok((pkcs8, derived))
-    })
-}
-
 /// One new key in a dynodoc-key-v2 file, the other kept.
 fn rotate(
     path: &Path,
@@ -401,7 +372,8 @@ fn rotate(
     rekey(path, Some(out), sources, |pkcs8, encryption| {
         let encryption = encryption.ok_or_else(|| {
             anyhow::anyhow!(
-                "{} is a dynodoc-key-v1 file; run `device upgrade-key` first",
+                "{} is a dynodoc-key-v1 file; run `dynodoc device protect {}` first",
+                path.display(),
                 path.display()
             )
         })?;
@@ -457,18 +429,47 @@ fn unprotect(
 }
 
 pub fn run(action: Action) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::io::IsTerminal as _;
     match action {
         Action::Keygen {
             out,
-            encrypt,
             keystore: os_keystore,
+            plain,
+            i_understand,
         } => {
+            let encrypt = !plain;
+            if plain {
+                anyhow::ensure!(
+                    i_understand,
+                    "creating an unencrypted private key requires --i-understand"
+                );
+            }
+            let out = match out {
+                Some(path) => path,
+                None => {
+                    let path = crate::config::default_device_key_path()?;
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent).with_context(|| {
+                            format!("creating key directory {}", parent.display())
+                        })?;
+                    }
+                    path
+                }
+            };
             let provider = if os_keystore {
                 Some(Provider::native()?)
             } else {
                 None
             };
-            println!("{}", keygen(&out, encrypt, provider, &Sources::current())?);
+            let public = keygen(&out, encrypt, provider, &Sources::current())?;
+            if std::io::stderr().is_terminal() {
+                eprintln!(
+                    "Saved key to {}. Next step: enroll it in Profile > Signing keys.",
+                    out.display()
+                );
+            }
+            println!("{public}");
         }
         Action::PublicKey { key } => {
             let key = crate::signing::load_signer(&key)?;
@@ -482,7 +483,8 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             out,
         } => {
             let mut bytes = Vec::new();
-            std::fs::File::open(challenge)?
+            std::fs::File::open(&challenge)
+                .with_context(|| format!("cannot open {}", challenge.display()))?
                 .take(MAX_PROOF_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
             anyhow::ensure!(bytes.len() <= MAX_PROOF_BYTES, "challenge too large");
@@ -516,21 +518,9 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             };
             let public = protect(&key, out.as_deref(), provider, &Sources::current())?;
             eprintln!(
-                "The key file is now encrypted (dynodoc-key-v2). Its public key is unchanged:"
+                "The key file is now protected (dynodoc-key-v2, Argon2id). Its public key is unchanged:"
             );
             println!("{public}");
-        }
-        Action::Rewrap { key, out } => {
-            let public = rewrap(&key, out.as_deref(), &Sources::current())?;
-            eprintln!(
-                "The key file is re-encrypted with the current key derivation. Its public key is unchanged:"
-            );
-            println!("{public}");
-        }
-        Action::UpgradeKey { key, out } => {
-            let (signing, encryption) = upgrade(&key, out.as_deref(), &Sources::current())?;
-            eprintln!("The key file is now dynodoc-key-v2 with a separate encryption key. Both public keys are unchanged (signing, then encryption):");
-            println!("{signing}\n{encryption}");
         }
         Action::Rotate { key, which, out } => {
             let (signing, encryption) = rotate(&key, which, &out, &Sources::current())?;
@@ -697,7 +687,7 @@ mod tests {
         };
         assert_eq!(kdf_of(&old), keyfile::KDF_NAME);
 
-        assert_eq!(rewrap(&path, None, &sources()).unwrap(), public);
+        assert_eq!(protect(&path, None, None, &sources()).unwrap(), public);
         let new = std::fs::read(&path).unwrap();
         assert_eq!(kdf_of(&new), keyfile::ARGON2ID_NAME);
         crate::private_file::assert_owner_only(&path);
@@ -705,11 +695,13 @@ mod tests {
         // Same passphrase, same key.
         let loaded = crate::signing::load_with(&path, &sources()).unwrap();
         assert_eq!(public_of(&loaded), public);
-        // A plain key, and a key-store-bound file, are not rewrapped.
+        // A plain key is protected to v2 in place.
         let plain = dir.join("plain.der");
         keygen(&plain, false, None, &Sources::default()).unwrap();
-        let error = rewrap(&plain, None, &sources()).unwrap_err().to_string();
-        assert!(error.contains("not an encrypted key file"), "{error}");
+        assert_eq!(
+            protect(&plain, None, None, &sources()).unwrap(),
+            public_of(&crate::signing::load_with(&plain, &sources()).unwrap())
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -732,12 +724,9 @@ mod tests {
         // Same key, same public key, through the transparent loader.
         let loaded = crate::signing::load_with(&path, &sources()).unwrap();
         assert_eq!(public_of(&loaded), public);
-        // A second protect refuses and leaves the file as it is.
-        let error = protect(&path, None, None, &sources())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("already encrypted"), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), encrypted);
+        // A second protect is idempotent and keeps the same public key.
+        assert_eq!(protect(&path, None, None, &sources()).unwrap(), public);
+        let encrypted = std::fs::read(&path).unwrap();
 
         // Unprotect needs the explicit confirmation and then restores the plain key.
         let error = unprotect(&path, None, false, &sources())
@@ -872,7 +861,6 @@ mod tests {
             "keygen",
             "--out",
             "k",
-            "--encrypt",
             "--passphrase",
             "hunter2-hunter2",
         ]);
@@ -880,7 +868,7 @@ mod tests {
     }
 
     /// dynodoc-key-v2 (decision 035, OQ-CR-5): a v1 file still opens with the encryption key
-    /// derived from its signing key; `upgrade-key` carries both keys into v2 unchanged; then
+    /// derived from its signing key; `protect` carries both keys into v2 unchanged; then
     /// each key rotates without the other, under the same passphrase.
     #[test]
     fn v1_still_opens_upgrades_to_v2_and_each_key_rotates_alone() {
@@ -902,17 +890,14 @@ mod tests {
         );
 
         let v2 = dir.join("v2.json");
-        assert_eq!(
-            upgrade(&v1, Some(&v2), &sources()).unwrap(),
-            (signing.clone(), encryption.clone())
-        );
+        assert_eq!(protect(&v1, Some(&v2), None, &sources()).unwrap(), signing);
         assert!(String::from_utf8(std::fs::read(&v2).unwrap())
             .unwrap()
             .contains("\"dynodoc-key-v2\""));
         let upgraded = crate::signing::load_device_keys(&v2, &sources()).unwrap();
         assert!(!upgraded.legacy);
         assert_eq!(upgraded.encryption.public_hex(), encryption);
-        assert!(upgrade(&v2, None, &sources()).is_err(), "already v2");
+        assert_eq!(protect(&v2, None, None, &sources()).unwrap(), signing);
 
         // A new encryption key keeps the signing key, and the reverse.
         let enc = dir.join("enc.json");

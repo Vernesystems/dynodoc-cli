@@ -106,6 +106,32 @@ fn is_secret(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn summarize_error_body(bytes: &[u8]) -> String {
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(200)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
+        let code = map.get("code").and_then(|v| v.as_str()).map(sanitize);
+        let error = map
+            .get("error")
+            .and_then(|v| v.as_str())
+            .or_else(|| map.get("message").and_then(|v| v.as_str()))
+            .map(sanitize);
+        return match (code, error) {
+            (Some(c), Some(e)) if !c.is_empty() && !e.is_empty() => format!("{c}: {e}"),
+            (Some(c), _) if !c.is_empty() => c,
+            (_, Some(e)) if !e.is_empty() => e,
+            _ => String::new(),
+        };
+    }
+    String::new()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseItem {
     pub name: String,
@@ -425,20 +451,49 @@ impl Client {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(bytes.to_vec());
         }
-        request.send().await.map_err(|_| anyhow!("remote request failed or timed out; retry is safe, fetch after an uncertain ref update"))
+        request.send().await.map_err(|err| {
+            let reason = if err.is_timeout() {
+                "request timed out"
+            } else if err.is_connect() {
+                "DNS/connect or TLS error reaching remote"
+            } else if err.is_body() || err.is_decode() {
+                "error reading remote response body"
+            } else {
+                "remote transport failure"
+            };
+            anyhow!("{reason}; retry is safe, fetch after an uncertain ref update")
+        })
     }
-    /// Success status, bounded body and JSON decoding, without logging the body.
+    /// Success status, bounded body and JSON decoding, without logging full sensitive bodies.
     async fn finish<T: DeserializeOwned>(
         &self,
         mut response: reqwest::Response,
         label: &str,
         cap: usize,
     ) -> anyhow::Result<T> {
-        ensure!(
-            response.status().is_success(),
-            "remote HTTP {} at {label}; no response body logged",
-            response.status().as_u16()
-        );
+        let status = response.status();
+        if !status.is_success() {
+            let mut err_bytes = Vec::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                let take = chunk.len().min(1024usize.saturating_sub(err_bytes.len()));
+                if take == 0 {
+                    break;
+                }
+                err_bytes.extend_from_slice(&chunk[..take]);
+                if err_bytes.len() >= 1024 {
+                    break;
+                }
+            }
+            let summary = summarize_error_body(&err_bytes);
+            if summary.is_empty() {
+                anyhow::bail!(
+                    "remote HTTP {} at {label}; no error detail returned",
+                    status.as_u16()
+                );
+            } else {
+                anyhow::bail!("remote HTTP {} at {label}: {summary}", status.as_u16());
+            }
+        }
         ensure!(
             response.content_length().is_none_or(|n| n <= cap as u64),
             "remote response exceeds byte limit"

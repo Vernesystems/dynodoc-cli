@@ -181,9 +181,24 @@ fn read_hidden_line() -> std::io::Result<String> {
     }
 }
 
+#[cfg(unix)]
+struct RestoreEcho<'a> {
+    stty: &'a str,
+    saved: String,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreEcho<'_> {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(self.stty)
+            .arg(&self.saved)
+            .stdin(std::process::Stdio::inherit())
+            .status();
+    }
+}
+
 /// Unix: `stty` from a fixed system path (never found through `PATH`), on the
-/// inherited terminal. Echo is restored from the saved settings afterwards. A
-/// signal that kills the process mid-prompt leaves echo off; `stty sane` fixes it.
+/// inherited terminal. Echo is restored by RAII drop guard afterwards.
 #[cfg(unix)]
 fn read_hidden_line() -> std::io::Result<String> {
     use std::process::{Command, Stdio};
@@ -199,6 +214,7 @@ fn read_hidden_line() -> std::io::Result<String> {
         return Err(std::io::Error::other("cannot read the terminal settings"));
     }
     let saved = String::from_utf8_lossy(&saved.stdout).trim().to_owned();
+    let _restore = RestoreEcho { stty, saved };
     let off = Command::new(stty)
         .arg("-echo")
         .stdin(Stdio::inherit())
@@ -206,12 +222,7 @@ fn read_hidden_line() -> std::io::Result<String> {
     if !off.success() {
         return Err(std::io::Error::other("cannot turn terminal echo off"));
     }
-    let line = read_line_bounded();
-    let _ = Command::new(stty)
-        .arg(saved)
-        .stdin(Stdio::inherit())
-        .status();
-    line
+    read_line_bounded()
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -240,24 +251,29 @@ pub fn unlock(sources: &Sources, label: &str) -> anyhow::Result<Secret> {
     prompt_line(&format!("Passphrase for {label}: "))
 }
 
-/// A passphrase for a new or re-encrypted key. A prompt asks twice; a file is
-/// taken as is. At least [`MIN_NEW_PASSPHRASE_BYTES`] bytes either way.
+/// A passphrase for a new or re-encrypted key. A prompt asks twice (validating minimum
+/// length immediately after the first entry); a file is taken as is. At least
+/// [`MIN_NEW_PASSPHRASE_BYTES`] bytes either way.
 pub fn create(sources: &Sources, label: &str) -> anyhow::Result<Secret> {
-    let secret = match existing(sources)? {
-        Some(secret) => secret,
+    match existing(sources)? {
+        Some(secret) => {
+            check_new(&secret)?;
+            Ok(secret)
+        }
         None => {
             ensure!(sources.interactive, NO_SOURCE);
-            let first = prompt_line(&format!("New passphrase for {label}: "))?;
+            let first = prompt_line(&format!(
+                "New passphrase for {label} (at least {MIN_NEW_PASSPHRASE_BYTES} bytes): "
+            ))?;
+            check_new(&first)?;
             let again = prompt_line("Repeat the passphrase: ")?;
             ensure!(
                 first.as_bytes() == again.as_bytes(),
                 "the two passphrases differ; nothing was written"
             );
-            first
+            Ok(first)
         }
-    };
-    check_new(&secret)?;
-    Ok(secret)
+    }
 }
 
 fn check_new(secret: &Secret) -> anyhow::Result<()> {

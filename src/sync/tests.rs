@@ -452,7 +452,9 @@ fn credential_options_conflict_and_require_a_source_for_network_actions() {
     let parse = |extra: &[&str], action: &str| {
         let mut args = vec![
             "sync",
+            "--repo",
             "repo.sqlite",
+            "--project",
             "11111111-1111-4111-8111-111111111111",
             "--remote",
             "remote.json",
@@ -465,10 +467,10 @@ fn credential_options_conflict_and_require_a_source_for_network_actions() {
         args.push(action);
         Cli::try_parse_from(args)
     };
-    assert!(parse(&["--device-key", "k.der"], "fetch").is_ok());
+    assert!(parse(&["--key", "k.der"], "fetch").is_ok());
     assert!(parse(&["--token-file", "a", "--refresh-token-file", "r"], "fetch").is_ok());
-    assert!(parse(&["--device-key", "k", "--token-file", "a"], "fetch").is_err());
-    assert!(parse(&["--device-key", "k", "--refresh-token-file", "r"], "fetch").is_err());
+    assert!(parse(&["--key", "k", "--token-file", "a"], "fetch").is_err());
+    assert!(parse(&["--key", "k", "--refresh-token-file", "r"], "fetch").is_err());
     // Rotation replaces both files, so they must be two files.
     let same = parse(
         &[
@@ -583,7 +585,9 @@ fn device_scopes_are_the_least_the_action_needs_and_never_include_review() {
     let scopes = |action: &[&str]| {
         let mut args = vec![
             "sync",
+            "--repo",
             "repo.sqlite",
+            "--project",
             "11111111-1111-4111-8111-111111111111",
             "--remote",
             "remote.json",
@@ -591,7 +595,7 @@ fn device_scopes_are_the_least_the_action_needs_and_never_include_review() {
             "pins.sqlite",
             "--branch",
             "main",
-            "--device-key",
+            "--key",
             "key.der",
         ];
         args.extend(action);
@@ -601,7 +605,7 @@ fn device_scopes_are_the_least_the_action_needs_and_never_include_review() {
     assert_eq!(scopes(&["pull", "main"]), ["history:read"]);
     assert_eq!(scopes(&["plan", "ab", "--out", "p.json"]), ["history:read"]);
     assert_eq!(
-        scopes(&["push", "plan.json"]),
+        scopes(&["push", "--plan", "plan.json"]),
         ["history:read", "history:write"]
     );
     assert_eq!(scopes(&["release", "list"]), ["history:read"]);
@@ -618,7 +622,7 @@ fn device_scopes_are_the_least_the_action_needs_and_never_include_review() {
     );
     for action in [
         &["fetch"][..],
-        &["push", "plan.json"],
+        &["push", "--plan", "plan.json"],
         &["plan", "ab", "--out", "p.json"],
         &["release", "list"],
         &["release", "show", "v1.0.0"],
@@ -869,7 +873,7 @@ async fn remote_history_log_single_page_default_and_formatting() {
     assert!(text.contains(&format!("commit {}", a1.as_str())));
     assert!(text.contains(&format!("Parent: {}", a0.as_str())));
     assert!(text.contains("Author: author_key_1"));
-    assert!(text.contains("Date:   2000"));
+    assert!(text.contains("Date:   1970-01-01T00:00:02"));
     assert!(text.contains("    feat: second commit"));
     assert!(text.contains(&format!("commit {}", a0.as_str())));
     assert!(text.contains("Author: author_key_0"));
@@ -1319,14 +1323,14 @@ async fn remote_history_log_cli_options_execution_and_local_state_untouched() {
     std::fs::write(&token_file, "valid-token").unwrap();
 
     let options_json = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -1338,20 +1342,19 @@ async fn remote_history_log_cli_options_execution_and_local_state_untouched() {
             all: false,
             verify: false,
             expect_tip: None,
-            json: true,
         },
     };
-    run(options_json).await.unwrap();
+    run_json(options_json).await.unwrap();
 
     let options_text = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -1363,7 +1366,6 @@ async fn remote_history_log_cli_options_execution_and_local_state_untouched() {
             all: false,
             verify: false,
             expect_tip: None,
-            json: false,
         },
     };
     run(options_text).await.unwrap();
@@ -2257,14 +2259,14 @@ async fn verify_remote_history_cli_options_execution_and_local_state_untouched()
     std::fs::write(&token_file, "valid-token").unwrap();
 
     let options_json = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -2276,20 +2278,19 @@ async fn verify_remote_history_cli_options_execution_and_local_state_untouched()
             all: false,
             verify: true,
             expect_tip: Some(served_a0.clone()),
-            json: true,
         },
     };
-    run(options_json).await.unwrap();
+    run_json(options_json).await.unwrap();
 
     let options_text = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -2301,7 +2302,6 @@ async fn verify_remote_history_cli_options_execution_and_local_state_untouched()
             all: false,
             verify: true,
             expect_tip: Some(served_a0.clone()),
-            json: false,
         },
     };
     run(options_text).await.unwrap();
@@ -2783,14 +2783,14 @@ async fn remote_compare_cli_options_execution() {
 
     // Run with json: true
     let options_json = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -2799,21 +2799,20 @@ async fn remote_compare_cli_options_execution() {
             from: from.clone(),
             to: to.clone(),
             path: None,
-            json: true,
         },
     };
-    run(options_json).await.unwrap();
+    run_json(options_json).await.unwrap();
 
     // Run with json: false (text)
     let options_text = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -2822,7 +2821,6 @@ async fn remote_compare_cli_options_execution() {
             from: from.clone(),
             to: to.clone(),
             path: None,
-            json: false,
         },
     };
     run(options_text).await.unwrap();
@@ -3534,14 +3532,14 @@ async fn remote_file_compare_cli_options_execution() {
 
     // Run with json: true
     let options_json = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -3550,21 +3548,20 @@ async fn remote_file_compare_cli_options_execution() {
             from: from.clone(),
             to: to.clone(),
             path: Some("doc.txt".into()),
-            json: true,
         },
     };
-    run(options_json).await.unwrap();
+    run_json(options_json).await.unwrap();
 
     // Run with json: false (text)
     let options_text = Options {
-        repository: repo_path.clone(),
-        project,
-        remote: remote_file.clone(),
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
         token_file: Some(token_file.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: pin_path.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,
@@ -3573,7 +3570,6 @@ async fn remote_file_compare_cli_options_execution() {
             from: from.clone(),
             to: to.clone(),
             path: Some("doc.txt".into()),
-            json: false,
         },
     };
     run(options_text).await.unwrap();
@@ -3691,14 +3687,14 @@ async fn export_file_equivalence_with_local_export_and_leaves_local_repo_unmodif
 
     let cli_out = std::env::temp_dir().join(format!("test-cli-export-{}.json", Uuid::new_v4()));
     let opts = Options {
-        repository: p2.clone(),
-        project,
-        remote: remote_json_path.clone(),
+        repo: Some(p2.clone()),
+        project: Some(project),
+        remote: Some(remote_json_path.clone()),
         token_file: Some(token_path.clone()),
         refresh_token_file: None,
-        device_key: None,
-        journal: j2.clone(),
-        branch: "main".into(),
+        key: None,
+        journal: Some(j2.clone()),
+        branch: Some("main".into()),
         allow_loopback_http: true,
         accept_authority_break: None,
         transparency_policy: None,

@@ -1,4 +1,4 @@
-//! End-to-end tests for Git-style `engine-cli repo` discovery, safety checks,
+//! End-to-end tests for Git-style `dynodoc repo` discovery, safety checks,
 //! branch ref resolution, `DYNODOC_KEY`, default `--authored-at-ms`, and clean stdout.
 use std::{
     path::{Path, PathBuf},
@@ -165,7 +165,18 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
 
     let key = root.join("author.der");
     let key_str = key.to_str().unwrap();
-    let keygen = cli(&root, &["device", "keygen", "--out", key_str], &[]);
+    let keygen = cli(
+        &root,
+        &[
+            "device",
+            "keygen",
+            "--plain",
+            "--i-understand",
+            "--out",
+            key_str,
+        ],
+        &[],
+    );
     assert!(keygen.status.success());
 
     let state_file = root.join("state.json");
@@ -178,6 +189,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
         &nested,
         &[
             "repo",
+            "plumbing",
             "store-state",
             DOCUMENT,
             state_file.to_str().unwrap(),
@@ -220,6 +232,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
         &nested,
         &[
             "repo",
+            "plumbing",
             "store-state",
             DOCUMENT,
             state2_file.to_str().unwrap(),

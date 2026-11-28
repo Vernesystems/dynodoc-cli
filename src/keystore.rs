@@ -186,7 +186,7 @@ fn run(command: &Command, what: &str) -> anyhow::Result<Secret> {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -201,11 +201,23 @@ fn run(command: &Command, what: &str) -> anyhow::Result<Secret> {
     }
     let output = child.wait_with_output()?;
     let out = Secret::new(output.stdout);
-    ensure!(
-        output.status.success(),
-        "the OS keystore refused to {what} (exit status {:?})",
-        output.status.code()
-    );
+    if !output.status.success() {
+        let stderr_note: String = String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(512)
+            .collect();
+        let trimmed = stderr_note.trim();
+        let detail = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!(": {trimmed}")
+        };
+        anyhow::bail!(
+            "the OS keystore refused to {what} (exit status {:?}){detail}; ensure gnome-keyring / Secret Service is unlocked, or use --passphrase-file",
+            output.status.code()
+        );
+    }
     Ok(out)
 }
 

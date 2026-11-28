@@ -3,13 +3,7 @@
     "dynodoc": {
       "command": "dynodoc",
       "args": [
-        "mcp",
-        "--remote",
-        "${DYNODOC_REMOTE}",
-        "--project",
-        "${DYNODOC_PROJECT}",
-        "--device-key",
-        "${DYNODOC_KEY}"
+        "mcp"
       ],
       "env": {
         "DYNODOC_WRITE": "${DYNODOC_WRITE:-off}"

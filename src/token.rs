@@ -308,7 +308,7 @@ mod tests {
         assert!(error.to_string().contains("invalid Ed25519 signature"));
     }
 
-    /// `sync --device-key` and `mcp` (decision 043): a token key behind the shared signer
+    /// `sync --key` and `mcp` (decision 043): a token key behind the shared signer
     /// signs a device-session proof the server's check accepts; a broken token signs none.
     #[test]
     fn a_shared_token_key_opens_device_sessions_and_a_broken_one_signs_nothing() {

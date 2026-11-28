@@ -1,4 +1,4 @@
-//! The real `engine-cli` binary with encrypted key files: key creation, protection
+//! The real `dynodoc` binary with encrypted key files: key creation, protection
 //! and conversion, transparent loading by `device`, `repository commit` and
 //! `sync`, the passphrase sources, and that no secret appears in arguments or
 //! output. Everything is synthetic and local; the sync case talks only to a
@@ -89,7 +89,6 @@ fn encrypted_keys_are_created_loaded_converted_and_never_leak_the_passphrase() {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(&key),
             "--passphrase-file",
@@ -110,7 +109,6 @@ fn encrypted_keys_are_created_loaded_converted_and_never_leak_the_passphrase() {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(&key),
             "--passphrase-file",
@@ -180,7 +178,6 @@ fn encrypted_keys_are_created_loaded_converted_and_never_leak_the_passphrase() {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(&dir.join("x.json")),
             "--passphrase",
@@ -198,7 +195,6 @@ fn encrypted_keys_are_created_loaded_converted_and_never_leak_the_passphrase() {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(&dir.join("short.json")),
             "--passphrase-file",
@@ -309,7 +305,6 @@ fn an_encrypted_key_signs_a_commit_in_the_local_repository_flow() {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(&key),
             "--passphrase-file",
@@ -321,8 +316,9 @@ fn an_encrypted_key_signs_a_commit_in_the_local_repository_flow() {
     let public = text(&created.stdout).trim().to_owned();
 
     let database = dir.join("project.sqlite");
+    let database_str = s(&database);
     let repo = |action: &[&str], extra: &[&str]| {
-        let mut args = vec!["repository", s(&database), PROJECT];
+        let mut args = vec!["repo", "--repo", database_str, "--project", PROJECT];
         args.extend(action);
         args.extend(extra);
         run(&args, &[("DYNODOC_KEY_PASSPHRASE_FILE", &pass)])
@@ -333,7 +329,7 @@ fn an_encrypted_key_signs_a_commit_in_the_local_repository_flow() {
         r#"{"nodes":{"00000000000000000000000001":{"id":"00000000000000000000000001","parent_id":null,"type":"paragraph","pos":"p000000","var_name":null,"deleted":false,"current_fields":{"label":"Encrypted key flow"}}},"comments":[],"suggestions":{},"removed_choices":[]}"#,
     )
     .unwrap();
-    let stored = repo(&["store-state", DOCUMENT, s(&state)], &[]);
+    let stored = repo(&["plumbing", "store-state", DOCUMENT, s(&state)], &[]);
     assert!(stored.status.success(), "{}", all_output(&stored));
     let stored: serde_json::Value = serde_json::from_slice(&stored.stdout).unwrap();
     let manifest = dir.join("commit.json");
@@ -351,8 +347,10 @@ fn an_encrypted_key_signs_a_commit_in_the_local_repository_flow() {
     // Without a passphrase source the command fails before storing anything.
     let refused = run(
         &[
-            "repository",
+            "repo",
+            "--repo",
             s(&database),
+            "--project",
             PROJECT,
             "commit",
             s(&manifest),
@@ -412,7 +410,6 @@ fn sync_loads_an_encrypted_device_key_and_signs_in_with_its_public_key() {
         &[
             "device",
             "keygen",
-            "--encrypt",
             "--out",
             s(&key),
             "--passphrase-file",
@@ -439,7 +436,9 @@ fn sync_loads_an_encrypted_device_key_and_signs_in_with_its_public_key() {
     let sync = |passphrase: Option<&Path>| {
         let mut args = vec![
             "sync",
+            "--repo",
             s(&repository),
+            "--project",
             PROJECT,
             "--remote",
             s(&remote),
@@ -447,7 +446,7 @@ fn sync_loads_an_encrypted_device_key_and_signs_in_with_its_public_key() {
             s(&journal),
             "--branch",
             "main",
-            "--device-key",
+            "--key",
             s(&key),
             "--allow-loopback-http",
         ];

@@ -1,6 +1,6 @@
 //! A local MCP backend for one sealed file of an encrypted project (clients document 8.2):
 //! the file was delegated to this agent's key by a person, with typed consent, through
-//! `engine-cli e2ee delegate`; this process opens the delegation, decrypts the file into memory
+//! `dynodoc e2ee delegate`; this process opens the delegation, decrypts the file into memory
 //! and answers read tools from it. Nothing is written to disk, nothing goes to the service but
 //! ciphertext fetches, and there is no write tool: proposals on encrypted files are a later
 //! phase. The hosted gateway refuses sealed files (`422 encrypted_project`, `local_agent`).
