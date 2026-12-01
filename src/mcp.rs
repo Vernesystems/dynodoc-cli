@@ -70,7 +70,8 @@ pub struct Options {
 
 #[derive(Subcommand)]
 pub enum McpAction {
-    /// Check remote.json, server reachability, key unlock, write scopes, and confirmation channel.
+    /// Check remote.json, server reachability, key unlock, the key's class and project grant, the
+    /// agent routes, write scopes, and confirmation channel.
     Doctor,
     /// Print OS-escaped MCP client configuration for a supported AI client.
     Setup {
@@ -116,7 +117,9 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let cfg = crate::config::Config::load_for(&cwd)?;
     let resolved_remote = options.remote.or_else(|| cfg.remote.map(PathBuf::from));
     let resolved_project = options.project.or(cfg.project);
-    let resolved_key = options.key.or(cfg.key);
+    // The agent key `dynodoc login --agent` enrolled; a person's key (`key`) can never read through
+    // MCP, but stays the fallback so `mcp doctor` can say so.
+    let resolved_key = options.key.or(cfg.agent_key).or(cfg.key);
 
     if let Some(action) = options.action {
         return match action {

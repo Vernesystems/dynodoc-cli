@@ -185,6 +185,7 @@ jobs:
           Run anyway, only after the checksum matches.
           EOF
           cd archives
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          # An alpha is a full release marked Latest, never a pre-release (owner, 1 December 2026).
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "Dynodoc CLI $TAG" --notes-file ../notes.md \
             *.tar.gz *.zip SHA256SUMS

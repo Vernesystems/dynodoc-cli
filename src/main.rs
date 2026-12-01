@@ -49,7 +49,8 @@ Quickstart:
   dynodoc status
   dynodoc log
   dynodoc push --dry-run
-  dynodoc mcp setup claude-code"
+  dynodoc login --agent https://app.dynodoc.online   (an AI agent's own key)
+  dynodoc mcp setup claude-code --project <project-uuid>"
 )]
 struct Cli {
     /// Local SQLite repository path (defaults to discovering .dynodoc/repo.sqlite, config, or DYNODOC_REPO).
@@ -185,7 +186,8 @@ enum Command {
         #[arg(long)]
         write_template: Option<PathBuf>,
     },
-    /// Sign in to a Dynodoc server via browser (1-click device key enrollment + remote pin).
+    /// Sign in to a Dynodoc server via browser (1-click device key enrollment + remote pin;
+    /// `--agent` enrols a separate key for an AI agent).
     Login(login::Options),
     /// Manage the pinned remote server (`add`, `show`, `remove`).
     Remote {

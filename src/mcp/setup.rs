@@ -41,6 +41,7 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
         anyhow::anyhow!("--remote (or DYNODOC_REMOTE / .dynodoc/config.toml) is not set")
     });
     let mut parsed_base = None;
+    let mut authority = None;
     match remote_path {
         Ok(path) => match super::read_capped(path, 8192)
             .with_context(|| format!("cannot read remote file {}", path.display()))
@@ -62,6 +63,7 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
                     remote.url, remote.authority
                 );
                 parsed_base = Some(url);
+                authority = Some(remote.authority);
             }
             Err(err) => {
                 failures += 1;
@@ -74,7 +76,7 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
         }
     }
 
-    if let Some(base) = parsed_base {
+    if let Some(base) = parsed_base.clone() {
         let cap_url = base
             .join("capabilities")
             .context("building capabilities URL")?;
@@ -102,6 +104,7 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
         println!("[FAIL] GET /capabilities skipped (no valid remote.json)");
     }
 
+    let mut loaded = None;
     match args.key {
         Some(path) => match crate::signing::SharedSigner::load(path) {
             Ok(signer) => {
@@ -115,6 +118,7 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
                     path.display(),
                     pub_hex
                 );
+                loaded = Some(signer);
             }
             Err(err) => {
                 failures += 1;
@@ -137,6 +141,12 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
         }
     } else {
         println!("[WARN] project UUID not set (--project or DYNODOC_PROJECT)");
+    }
+
+    if let (Some(base), Some(authority), Some(key), Some(project)) =
+        (parsed_base, authority, loaded, args.project)
+    {
+        failures += check_agent_access(base, authority, key, project).await;
     }
 
     let confirm_found = args
@@ -170,6 +180,101 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
 
     anyhow::ensure!(failures == 0, "mcp doctor reported {failures} failure(s)");
     Ok(())
+}
+
+/// Whether the key can do what the MCP server needs on `project`: a `content:read` device session
+/// and an answer from the agent routes. A key `dynodoc login` enrolled is a person's key, which the
+/// service never gives the content scopes (decision 026); say so instead of a bare 403.
+async fn check_agent_access(
+    base: reqwest::Url,
+    authority: Uuid,
+    key: crate::signing::SharedSigner,
+    project: Uuid,
+) -> usize {
+    let read = vec!["content:read".to_owned()];
+    let session =
+        match super::DeviceSession::new(base.clone(), project, authority, key, read.clone()) {
+            Ok(session) => session,
+            Err(err) => {
+                println!("[FAIL] device session: {err}");
+                return 1;
+            }
+        };
+    let token = match session.obtain(&read).await {
+        Ok((token, _)) => {
+            println!(
+                "[PASS] the key holds content:read on project {project} (device session issued)"
+            );
+            token
+        }
+        Err(engine_mcp::SessionError::Refused) => {
+            // A person's key may still reach the project with a person scope: then it is one.
+            let person = session.obtain(&["project:read".to_owned()]).await.is_ok();
+            if person {
+                println!(
+                    "[FAIL] this is a person's key (the kind `dynodoc login` enrols). A person's key can never read documents through MCP. Run `dynodoc login --agent` to enrol a separate AI agent key, grant it Read documents on project {project} in Profile > Signing keys, then run `dynodoc mcp setup` again."
+                );
+            } else {
+                println!(
+                    "[FAIL] the key has no content:read grant on project {project}. For an AI agent key: Profile > Signing keys > Grant a project > Read documents. A key from plain `dynodoc login` is a person's key and can never read through MCP: run `dynodoc login --agent` for an agent key."
+                );
+            }
+            return 1;
+        }
+        Err(_) => {
+            println!("[FAIL] device session for project {project}: the server could not be reached or did not answer");
+            return 1;
+        }
+    };
+    let Ok(url) = base.join(&format!("projects/{project}/agent/access")) else {
+        return 1;
+    };
+    let answer = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map(|http| {
+            http.get(url)
+                .bearer_auth(&token)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+        });
+    let response = match answer {
+        Ok(pending) => pending.await,
+        Err(err) => {
+            println!("[FAIL] agent routes: {err}");
+            return 1;
+        }
+    };
+    match response {
+        Ok(r) if r.status().is_success() => {
+            println!("[PASS] the agent routes answer for project {project} (AI agents are on)");
+            0
+        }
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+            println!("[FAIL] this server does not serve the agent routes (its operator has the agent gateway off)");
+            1
+        }
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let body = r.text().await.unwrap_or_default();
+            let reason: String = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or(body)
+                .chars()
+                .take(200)
+                .collect();
+            println!(
+                "[FAIL] the agent routes refused project {project} (HTTP {status}: {reason}). If AI agents are off for the project, an owner or manager turns them on in Project Settings > AI agents."
+            );
+            1
+        }
+        Err(err) => {
+            println!("[FAIL] agent routes unreachable: {err}");
+            1
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
