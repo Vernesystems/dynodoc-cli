@@ -294,6 +294,13 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
     if options.agent {
         eprintln!("  Key class:             AI agent (reads nothing until you grant it a project)");
     }
+    // The receipt key this login pins (trust on first use over HTTPS): shown in full so it can
+    // be compared with the key the operator publishes (docs RECEIPT-AUTHORITY-DECISION).
+    if let Some(receipt) = &started.authority_public_key {
+        eprintln!(
+            "  Receipt authority key: {receipt} (compare with your operator's published key)"
+        );
+    }
     eprintln!("  Check that the browser shows the same code and fingerprint, then approve.");
     eprintln!("  Open in your browser:  {verify_url}\n");
 
