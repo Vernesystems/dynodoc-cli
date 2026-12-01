@@ -157,6 +157,16 @@ fn explicit_origin_and_token_rules_reject_credential_urls_and_insecure_hosts() {
         false
     )
     .is_err());
+    // A remote pinned while the server had no receipt authority: refused, with what to do.
+    let keyless = Remote {
+        public_key: String::new(),
+        ..remote("https://example.test/".into(), Uuid::new_v4())
+    };
+    let refused = Client::new(keyless, Uuid::new_v4(), "synthetic", false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("install-ref-authority"), "{refused}");
 }
 
 #[tokio::test]

@@ -294,6 +294,13 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
     if options.agent {
         eprintln!("  Key class:             AI agent (reads nothing until you grant it a project)");
     }
+    // The receipt key this login pins (trust on first use over HTTPS): shown in full so it can
+    // be compared with the key the operator publishes (docs RECEIPT-AUTHORITY-DECISION).
+    if let Some(receipt) = &started.authority_public_key {
+        eprintln!(
+            "  Receipt authority key: {receipt} (compare with your operator's published key)"
+        );
+    }
     eprintln!("  Check that the browser shows the same code and fingerprint, then approve.");
     eprintln!("  Open in your browser:  {verify_url}\n");
 
@@ -344,24 +351,26 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
         }
     };
 
-    let remote_value = if let Some(auth_pk) = started.authority_public_key {
-        let remote = Remote {
-            version: 1,
-            url: base.as_str().to_owned(),
-            authority: started.authority,
-            public_key: auth_pk,
-        };
-        let remote_path = crate::config::default_remote_path()?;
-        if let Some(parent) = remote_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json_bytes = serde_json::to_vec_pretty(&remote)?;
-        std::fs::write(&remote_path, json_bytes)
-            .with_context(|| format!("writing {}", remote_path.display()))?;
-        remote_path.to_string_lossy().into_owned()
-    } else {
-        base.as_str().to_owned()
+    // Always a pinned remote.json: `mcp` and history commands read it. A server without a receipt
+    // authority yet gets an empty key, which history sync refuses with an explanation.
+    if started.authority_public_key.is_none() {
+        eprintln!(
+            "Note: this server has no receipt authority installed yet. Sign-in and MCP work;              history sync (push, pull, fetch) waits until its operator installs one."
+        );
+    }
+    let remote = Remote {
+        version: 1,
+        url: base.as_str().to_owned(),
+        authority: started.authority,
+        public_key: started.authority_public_key.unwrap_or_default(),
     };
+    let remote_path = crate::config::default_remote_path()?;
+    if let Some(parent) = remote_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&remote_path, serde_json::to_vec_pretty(&remote)?)
+        .with_context(|| format!("writing {}", remote_path.display()))?;
+    let remote_value = remote_path.to_string_lossy().into_owned();
 
     crate::config::set_key_for(&cwd, true, "remote", &remote_value)?;
     // An agent key never becomes the person's own `key` (history commands sign with that).
@@ -649,7 +658,7 @@ mod tests {
                         "interval": 1,
                         "challenge": "c".repeat(64),
                         "authority": Uuid::new_v4(),
-                        "authority_public_key": "b".repeat(64),
+                        "authority_public_key": null,
                     }))
                 }),
             )
@@ -698,6 +707,8 @@ mod tests {
         );
         let remote: Remote = serde_json::from_slice(&remote.unwrap()).unwrap();
         assert_eq!(remote.url, format!("{url}/api/device/"));
+        // No receipt authority on this server: still pinned (MCP needs it), with no key.
+        assert!(remote.public_key.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

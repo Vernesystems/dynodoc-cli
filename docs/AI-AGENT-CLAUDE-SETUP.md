@@ -15,7 +15,7 @@ The agent needs **its own key, enrolled as an AI agent key**. The key plain `dyn
 enrols is a person's key: it syncs history but can never read documents through MCP, and
 `mcp doctor` says so. An agent key can never push history or approve anything.
 
-1. **Enrol an AI agent key from the terminal** (`dynodoc-cli` v0.3.0-alpha.1 or later):
+1. **Enrol an AI agent key from the terminal** (`dynodoc-cli` v0.3.0-alpha.2 or later):
 
    ```sh
    dynodoc login --agent --keystore https://app.dynodoc.online

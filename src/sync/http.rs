@@ -31,7 +31,9 @@ pub struct Remote {
     /// API base, including a path prefix if required. Never a credential-bearing URL.
     pub url: String,
     pub authority: Uuid,
-    /// Obtain this key independently of the server's authority endpoint.
+    /// Obtain this key independently of the server's authority endpoint. Empty when the server
+    /// had no receipt authority at `dynodoc login`: MCP and sign-in work, history sync does not.
+    #[serde(default)]
     pub public_key: String,
 }
 
@@ -193,6 +195,10 @@ impl Client {
         ensure!(
             remote.version == 1 && !remote.authority.is_nil() && !project.is_nil(),
             "invalid remote scope/version"
+        );
+        ensure!(
+            !remote.public_key.is_empty(),
+            "the remote has no receipt-authority key: this server had none installed when you signed in. History sync needs it; ask the operator to install one (`engine-admin install-ref-authority`), then run `dynodoc login` again"
         );
         // Address and public key have the same canonical 32-byte hex encoding.
         Address::try_from(remote.public_key.clone())?;
