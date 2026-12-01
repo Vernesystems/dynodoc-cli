@@ -13,9 +13,9 @@ use uuid::Uuid;
 pub enum ConfigAction {
     /// Show resolved configuration and where each setting came from.
     Show,
-    /// Save a configuration setting (`repo`, `project`, `remote`, `journal`, `branch`, `key`).
+    /// Save a configuration setting (`repo`, `project`, `remote`, `journal`, `branch`, `key`, `agent_key`).
     Set {
-        /// Setting name (`repo`, `project`, `remote`, `journal`, `branch`, `key`).
+        /// Setting name (`repo`, `project`, `remote`, `journal`, `branch`, `key`, `agent_key`).
         key: String,
         /// Setting value.
         value: String,
@@ -25,7 +25,7 @@ pub enum ConfigAction {
     },
     /// Remove a configuration setting.
     Unset {
-        /// Setting name (`repo`, `project`, `remote`, `journal`, `branch`, `key`).
+        /// Setting name (`repo`, `project`, `remote`, `journal`, `branch`, `key`, `agent_key`).
         key: String,
         /// Remove from user-global config (`~/.config/dynodoc/config.toml`) instead of `.dynodoc/config.toml`.
         #[arg(long)]
@@ -33,7 +33,17 @@ pub enum ConfigAction {
     },
 }
 
-const VALID_KEYS: [&str; 6] = ["repo", "project", "remote", "journal", "branch", "key"];
+/// `agent_key`: the AI-agent key `dynodoc mcp` signs with (`dynodoc login --agent` sets it);
+/// `key` stays the person's own key for history commands.
+const VALID_KEYS: [&str; 7] = [
+    "repo",
+    "project",
+    "remote",
+    "journal",
+    "branch",
+    "key",
+    "agent_key",
+];
 
 pub fn run(action: ConfigAction, json_output: bool) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("reading current working directory")?;
@@ -50,6 +60,7 @@ pub fn run(action: ConfigAction, json_output: bool) -> anyhow::Result<()> {
                     "journal": cfg.journal,
                     "branch": cfg.branch,
                     "key": cfg.key,
+                    "agent_key": cfg.agent_key,
                     "local_config": local_path,
                     "global_config": global_path,
                 });
@@ -88,6 +99,13 @@ pub fn run(action: ConfigAction, json_output: bool) -> anyhow::Result<()> {
                     "key:     {}",
                     cfg.key.as_deref().map_or_else(
                         || "(default ~/.config/dynodoc/keys/device.key)".into(),
+                        |p| p.display().to_string()
+                    )
+                );
+                println!(
+                    "agent:   {}",
+                    cfg.agent_key.as_deref().map_or_else(
+                        || "(not set; `dynodoc login --agent` enrols one for MCP)".into(),
                         |p| p.display().to_string()
                     )
                 );
@@ -140,6 +158,7 @@ pub struct Config {
     pub journal: Option<PathBuf>,
     pub branch: Option<String>,
     pub key: Option<PathBuf>,
+    pub agent_key: Option<PathBuf>,
 }
 
 impl Config {
@@ -213,10 +232,12 @@ impl Config {
                 "journal" => self.journal = Some(resolve_path(&val)),
                 "branch" => self.branch = Some(val),
                 "key" => self.key = Some(resolve_path(&val)),
+                "agent_key" => self.agent_key = Some(resolve_path(&val)),
                 other => anyhow::bail!(
-                    "{}:{}: unknown config key `{other}` (expected one of: repo, project, remote, journal, branch, key)",
+                    "{}:{}: unknown config key `{other}` (expected one of: {})",
                     path.display(),
-                    idx + 1
+                    idx + 1,
+                    VALID_KEYS.join(", ")
                 ),
             }
         }
@@ -328,6 +349,11 @@ pub fn default_device_key_path() -> anyhow::Result<PathBuf> {
         anyhow!("cannot determine default key directory; pass --out PATH explicitly")
     })?;
     Ok(dir.join("keys").join("device.key"))
+}
+
+/// Where `dynodoc login --agent` keeps the AI agent's key: never the person's own key.
+pub fn default_agent_key_path() -> anyhow::Result<PathBuf> {
+    Ok(default_device_key_path()?.with_file_name("agent.key"))
 }
 
 pub fn user_config_dir() -> Option<PathBuf> {

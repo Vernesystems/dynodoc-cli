@@ -14,10 +14,12 @@ What is in it, all plain text (no hooks, no scripts):
 | `.mcp.json` | Starts `dynodoc mcp` over standard input and output |
 | `skills/dynodoc/SKILL.md` | How to read Dynodoc answers and how to propose well; loads only when needed |
 
-It needs the `dynodoc` program on your PATH and three environment variables (or equivalent
-settings in `~/.config/dynodoc/config.toml` / `.dynodoc/config.toml`):
-`DYNODOC_REMOTE` (the connection file), `DYNODOC_PROJECT` (the project id) and
-`DYNODOC_KEY` (the agent key file). Creating the key, running `dynodoc mcp setup` and
+It needs the `dynodoc` program on your PATH, an AI agent key (`dynodoc login --agent`
+enrols one and saves it with the connection file in `~/.config/dynodoc/config.toml`), and the
+project id: `DYNODOC_PROJECT`, or `project` in `.dynodoc/config.toml`. `DYNODOC_REMOTE` (the
+connection file) and `DYNODOC_KEY` (the agent key file) override the saved ones. The key plain
+`dynodoc login` enrols is your own and never reads through MCP. Creating the key, running
+`dynodoc mcp setup` and
 `dynodoc mcp doctor`, giving it access to one project, and revoking it are in
 [docs/AI-AGENT-CLAUDE-SETUP.md](../../../docs/AI-AGENT-CLAUDE-SETUP.md).
 

@@ -11,18 +11,24 @@ Dynodoc desktop app (or native OS dialog).
 
 ## Quick Setup (`dynodoc mcp setup` + `doctor`)
 
-1. **Create an encrypted agent key** (stored in your OS keystore so no passphrase prompt blocks MCP):
+The agent needs **its own key, enrolled as an AI agent key**. The key plain `dynodoc login`
+enrols is a person's key: it syncs history but can never read documents through MCP, and
+`mcp doctor` says so. An agent key can never push history or approve anything.
+
+1. **Enrol an AI agent key from the terminal** (`dynodoc-cli` v0.3.0-alpha.1 or later):
 
    ```sh
-   dynodoc device keygen --keystore --out agent.key
+   dynodoc login --agent --keystore https://app.dynodoc.online
    ```
 
-2. **Enrol the key in Dynodoc:**
-   - Open **Profile > Signing keys > Connect a local signing key**.
-   - Select **This key is for an AI agent**, paste the 64-hex public key printed above, download
-     the enrollment challenge, run `dynodoc device prove ...`, and upload the proof.
-   - Click **Grant a project**, select your project, and enable **Read documents**
-     (`content:read`).
+   Compare the pairing code and key fingerprint in the terminal with the browser page, then
+   click **Approve this AI agent key**. The key is saved as `~/.config/dynodoc/keys/agent.key`
+   (`--keystore` keeps its secret in the OS keystore, so no passphrase prompt blocks MCP) and
+   recorded as `agent_key` in the CLI configuration, which `dynodoc mcp` uses.
+
+2. **Grant it a project (in the browser):** **Profile > Signing keys**, on the AI agent key click
+   **Grant a project**, select your project and enable **Read documents** (`content:read`). Until
+   then it reads nothing.
 
 3. **Turn AI agents on for the project (Owner / Manager):**
    - Open the project's **Settings > AI agents** tab and enable **Let AI agents read this project**.
@@ -30,12 +36,17 @@ Dynodoc desktop app (or native OS dialog).
 4. **Generate the client config and verify everything works:**
 
    ```sh
-   dynodoc mcp setup claude-code --remote /path/remote.json --project <project-uuid> --key /path/agent.key
-   dynodoc mcp setup claude-desktop --remote /path/remote.json --project <project-uuid> --key /path/agent.key
-   dynodoc mcp doctor --remote /path/remote.json --project <project-uuid> --key /path/agent.key
+   dynodoc mcp setup claude-code --project <project-uuid>
+   dynodoc mcp setup claude-desktop --project <project-uuid>
+   dynodoc mcp doctor --project <project-uuid>
    ```
 
-   (`DYNODOC_REMOTE`, `DYNODOC_PROJECT`, `DYNODOC_KEY`, or `.dynodoc/config.toml` supply defaults automatically.)
+   (`--remote`, `--key`, `DYNODOC_REMOTE`, `DYNODOC_PROJECT`, `DYNODOC_KEY`, or
+   `.dynodoc/config.toml` override the defaults `login` saved.)
+
+Without the CLI sign-in, the key can be enrolled by hand instead: `dynodoc device keygen
+--keystore --out agent.key`, then **Profile > Signing keys > Connect a local signing key**,
+**This key is for an AI agent**, paste the public key, and prove it with `dynodoc device prove`.
 
 ---
 
@@ -125,7 +136,9 @@ team version until a person reviews and merges it in Dynodoc.
 ## Troubleshooting
 
 Run `dynodoc mcp doctor` to diagnose `remote.json`, `/capabilities` reachability, key unlock,
-write scopes, and confirmation dialog availability.
+whether the key holds `content:read` on the project (and, if not, whether it is a person's key
+that needs `dynodoc login --agent` or an agent key that needs a grant), whether the agent routes
+answer for the project, write scopes, and confirmation dialog availability.
 
 - Encrypted keys not bound to `--keystore` require `DYNODOC_KEY_PASSPHRASE_FILE` (or `--passphrase-file`), because MCP stdio cannot prompt interactively.
 - Write calls failing with `code=forbidden policy=write_scope` mean the key lacks `content:propose` / `content:submit`.

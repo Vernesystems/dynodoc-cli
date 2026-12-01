@@ -13,7 +13,8 @@ Server/database operator commands (`migrate`, `grant-runtime`, `auth`, `kms`, `v
 ## Quickstart
 
 ```sh
-# 1. Connect your CLI to a Dynodoc server (1-click browser sign-in + device key setup)
+# 1. Connect your CLI to a Dynodoc server (1-click browser sign-in + device key setup).
+#    Compare the pairing code and key fingerprint with the browser page, then approve.
 dynodoc login https://app.dynodoc.online
 
 # 2. Initialize a local repository (.dynodoc/repo.sqlite) and check status
@@ -27,10 +28,23 @@ dynodoc log
 dynodoc push --dry-run
 dynodoc push
 
-# 5. Configure and verify your AI assistant MCP connection
-dynodoc mcp setup claude-code
-dynodoc mcp doctor
+# 5. For an AI assistant (MCP), enrol a separate AI agent key, then grant it a project in the
+#    browser: Profile > Signing keys > Grant a project > Read documents.
+dynodoc login --agent --keystore https://app.dynodoc.online
+dynodoc mcp setup claude-code --project <project-uuid>
+dynodoc mcp doctor --project <project-uuid>
 ```
+
+The URL is the address you open Dynodoc with in the browser. `login` finds the server's API for
+command-line clients behind it (`<origin>/api/device/` on hosted and self-hosted servers) and
+pins it in `~/.config/dynodoc/remote.json`. Running `login` again with the same key confirms it
+(nothing new is enrolled); a revoked key, or one enrolled to another account, is refused with
+what to do.
+
+Your own key (plain `login`) syncs history but can never read documents through MCP; an AI agent
+key (`login --agent`, saved as `agent_key`) can only read and propose, reads nothing until you
+grant it a project, and never pushes history. `dynodoc mcp doctor` tells you which key it has and
+what is missing.
 
 ## Commands
 
@@ -49,7 +63,7 @@ dynodoc mcp doctor
 ### Connecting, Syncing & Setup
 | Command | Purpose |
 | --- | --- |
-| `dynodoc login <url>` | 1-click browser sign-in (pins server authority, creates & enrolls device key) |
+| `dynodoc login <url>` | 1-click browser sign-in (pins server authority, creates & enrolls device key; `--agent` for an AI agent key) |
 | `dynodoc remote` | Manage pinned remote servers (`add`, `show`, `remove`) |
 | `dynodoc fetch` / `pull` / `push` | Transfer signed history (`push --dry-run` previews without changing remote) |
 | `dynodoc config` | View or update settings (`show`, `set`, `unset` on local or `--global` config) |
