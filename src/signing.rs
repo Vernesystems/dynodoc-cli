@@ -41,6 +41,37 @@ pub(crate) fn read_key_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// How a key is protected, read without unlocking it, and its public key when the file
+/// states one: `passphrase`, `keystore:<provider>`, `unencrypted`, `pkcs11`, `missing` or
+/// `unreadable`. For `status --json`; nothing is decrypted and no secret is read.
+pub(crate) fn describe(path: &Path) -> (String, Option<String>) {
+    if path.to_str().is_some_and(|p| p.starts_with("pkcs11:")) {
+        return ("pkcs11".into(), None);
+    }
+    if !path.exists() {
+        return ("missing".into(), None);
+    }
+    let Ok(bytes) = read_key_file(path) else {
+        return ("unreadable".into(), None);
+    };
+    if keyfile::is_container(&bytes) {
+        return match keyfile::Container::parse(&bytes) {
+            Ok(container) => (
+                container.keystore().map_or_else(
+                    || "passphrase".into(),
+                    |k| format!("keystore:{}", k.provider),
+                ),
+                Some(container.public_key().to_owned()),
+            ),
+            Err(_) => ("unreadable".into(), None),
+        };
+    }
+    match keyfile::public_key_of(&bytes) {
+        Ok(public) => ("unencrypted".into(), Some(public)),
+        Err(_) => ("unreadable".into(), None),
+    }
+}
+
 /// Decrypt a parsed container: its OS keystore when it names one, otherwise a
 /// passphrase from the configured sources.
 pub(crate) fn unlock(

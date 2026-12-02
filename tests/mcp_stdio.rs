@@ -276,3 +276,39 @@ fn help_lists_the_options_and_the_whole_cli_still_starts() {
         assert!(help.contains(flag), "{flag} missing from:\n{help}");
     }
 }
+
+#[test]
+fn doctor_json_prints_one_document_with_every_check() {
+    let s = setup();
+    let mut command = mcp(&s, &["doctor", "--json"]);
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    assert!(
+        !output.status.success(),
+        "the configured API is unreachable"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON document ({e}): {}",
+            text(&output.stdout)
+        )
+    });
+    assert_eq!(report["ok"], false, "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|c| {
+        ["pass", "warn", "fail"].contains(&c["level"].as_str().unwrap_or_default())
+            && c["message"].is_string()
+    }));
+    assert_eq!(
+        report["failures"].as_u64(),
+        Some(checks.iter().filter(|c| c["level"] == "fail").count() as u64)
+    );
+    assert_eq!(checks[0]["level"], "pass", "{report}");
+    assert!(checks[0]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("remote.json valid"));
+    assert!(checks
+        .iter()
+        .any(|c| c["level"] == "pass" && c["message"].as_str().unwrap().contains(&s.public_key)));
+    let _ = std::fs::remove_dir_all(&s.dir);
+}

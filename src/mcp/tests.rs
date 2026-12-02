@@ -94,6 +94,16 @@ async fn session(
     .into_response()
 }
 
+/// A read route: answers only a bearer the mock issued.
+async fn files(headers: HeaderMap) -> axum::response::Response {
+    match headers.get(header::AUTHORIZATION).map(|v| v.to_str()) {
+        Some(Ok(bearer)) if bearer.starts_with("Bearer v4.local.mock-") => {
+            Json(json!({ "files": ["Notes.docx"] })).into_response()
+        }
+        _ => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
 async fn serve() -> (Arc<Mock>, DeviceSession) {
     let mock = Arc::new(Mock {
         challenges: AtomicUsize::new(0),
@@ -109,6 +119,7 @@ async fn serve() -> (Arc<Mock>, DeviceSession) {
     let app = Router::new()
         .route("/projects/{id}/device-sessions/challenge", post(challenge))
         .route("/projects/{id}/device-sessions", post(session))
+        .route("/projects/{id}/files", axum::routing::get(files))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = parse_base(&format!("http://{}/", listener.local_addr().unwrap()), true).unwrap();
@@ -311,6 +322,33 @@ async fn a_key_refused_the_read_scope_too_stays_refused() {
     mock.asked.lock().unwrap().clear();
     assert_eq!(session.token().await.err(), Some(SessionError::Unavailable));
     assert_eq!(mock.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn api_get_signs_a_read_session_and_returns_one_answer() {
+    let (mock, session) = serve().await;
+    let base = session.base.clone();
+    let read = vec!["project:read".to_owned()];
+    let files = format!("projects/{PROJECT}/files");
+    let body = crate::api::fetch(&session, &base, &read, &files)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({ "files": ["Notes.docx"] })
+    );
+    assert_eq!(*mock.asked.lock().unwrap(), [["project:read"]]);
+    // Another status is an error that names it.
+    let missing = crate::api::fetch(&session, &base, &read, "projects/x/missing")
+        .await
+        .unwrap_err();
+    assert!(missing.to_string().contains("HTTP 404"), "{missing}");
+    // A key the service refuses is a refusal, not an unreachable server.
+    mock.challenge_status.store(403, Ordering::SeqCst);
+    let refused = crate::api::fetch(&session, &base, &read, &files)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("refused"), "{refused}");
 }
 
 #[test]

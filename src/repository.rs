@@ -1140,6 +1140,26 @@ pub async fn run_status(
 
     let key = cfg.resolve_key(None);
     if json_output {
+        // Each configured key: the slot says its class (`key` is the person's own, `agent_key`
+        // the AI agent's, as `dynodoc login [--agent]` enrolled them; `mcp doctor` asks the
+        // server), how it is protected and its public key. Nothing is unlocked.
+        let keys: Vec<serde_json::Value> = [
+            ("key", "person", key.as_deref()),
+            ("agent_key", "agent", cfg.agent_key.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(slot, class, path)| {
+            let path = path?;
+            let (protection, public_key) = crate::signing::describe(path);
+            Some(serde_json::json!({
+                "slot": slot,
+                "class": class,
+                "path": path,
+                "protection": protection,
+                "public_key": public_key,
+            }))
+        })
+        .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -1150,6 +1170,8 @@ pub async fn run_status(
                 "branches": branch_count,
                 "remote": cfg.remote,
                 "key": key,
+                "agent_key": cfg.agent_key,
+                "keys": keys,
             }))?
         );
     } else {
@@ -2088,7 +2110,12 @@ pub async fn run_with_json(
                 }
                 Action::Show { commit } => {
                     let commit_addr = resolve_commit_ref(&repo, &commit).await?;
-                    serde_json::to_value(repo.commit(&commit_addr).await?)?
+                    let mut shown = serde_json::to_value(repo.commit(&commit_addr).await?)?;
+                    // The commit's own address (what `show` was given may be a branch or prefix).
+                    if let Some(fields) = shown.as_object_mut() {
+                        fields.insert("address".into(), serde_json::to_value(&commit_addr)?);
+                    }
+                    shown
                 }
                 Action::Log {
                     commit,

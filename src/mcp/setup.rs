@@ -32,10 +32,40 @@ pub struct DoctorArgs<'a> {
     pub confirm_file: Option<&'a Path>,
     pub allow_loopback_http: bool,
     pub write: bool,
+    /// Print one JSON document instead of `[PASS]` lines.
+    pub json: bool,
+}
+
+/// What `mcp doctor` found: each line printed as `[PASS] ...`, or with `--json` collected as
+/// `{"level": "pass"|"warn"|"fail", "message"}` and printed once as a single JSON document.
+struct Report {
+    json: bool,
+    checks: Vec<Value>,
+}
+
+impl Report {
+    fn say(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        if !self.json {
+            println!("{line}");
+        }
+        let (level, message) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("] "))
+            .map_or(("info".to_owned(), line.as_str()), |(level, message)| {
+                (level.to_ascii_lowercase(), message)
+            });
+        self.checks
+            .push(json!({"level": level, "message": message}));
+    }
 }
 
 pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
     let mut failures = 0usize;
+    let mut r = Report {
+        json: args.json,
+        checks: Vec::new(),
+    };
 
     let remote_path = args.remote.ok_or_else(|| {
         anyhow::anyhow!("--remote (or DYNODOC_REMOTE / .dynodoc/config.toml) is not set")
@@ -58,21 +88,21 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
                 Ok((remote, url))
             }) {
             Ok((remote, url)) => {
-                println!(
+                r.say(format!(
                     "[PASS] remote.json valid ({}, authority {})",
                     remote.url, remote.authority
-                );
+                ));
                 parsed_base = Some(url);
                 authority = Some(remote.authority);
             }
             Err(err) => {
                 failures += 1;
-                println!("[FAIL] remote.json: {err}");
+                r.say(format!("[FAIL] remote.json: {err}"));
             }
         },
         Err(err) => {
             failures += 1;
-            println!("[FAIL] remote.json: {err}");
+            r.say(format!("[FAIL] remote.json: {err}"));
         }
     }
 
@@ -85,23 +115,27 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
             .build()?;
         match http.get(cap_url.clone()).send().await {
             Ok(resp) if resp.status().is_success() => {
-                println!("[PASS] GET {} -> HTTP {}", cap_url, resp.status().as_u16());
+                r.say(format!(
+                    "[PASS] GET {} -> HTTP {}",
+                    cap_url,
+                    resp.status().as_u16()
+                ));
             }
             Ok(resp) => {
-                println!(
+                r.say(format!(
                     "[WARN] GET {} -> HTTP {} (server reachable, check gateway/route config)",
                     cap_url,
                     resp.status().as_u16()
-                );
+                ));
             }
             Err(err) => {
                 failures += 1;
-                println!("[FAIL] GET {} unreachable: {}", cap_url, err);
+                r.say(format!("[FAIL] GET {} unreachable: {}", cap_url, err));
             }
         }
     } else {
         failures += 1;
-        println!("[FAIL] GET /capabilities skipped (no valid remote.json)");
+        r.say("[FAIL] GET /capabilities skipped (no valid remote.json)");
     }
 
     let mut loaded = None;
@@ -113,40 +147,42 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect();
-                println!(
+                r.say(format!(
                     "[PASS] key loaded from {} (public key {})",
                     path.display(),
                     pub_hex
-                );
+                ));
                 loaded = Some(signer);
             }
             Err(err) => {
                 failures += 1;
-                println!("[FAIL] key {}: {err}", path.display());
+                r.say(format!("[FAIL] key {}: {err}", path.display()));
             }
         },
         None => {
             failures += 1;
-            println!("[FAIL] key: --key (or DYNODOC_KEY / .dynodoc/config.toml) is not set");
+            r.say("[FAIL] key: --key (or DYNODOC_KEY / .dynodoc/config.toml) is not set");
         }
     }
 
     if let Some(project) = args.project {
         if args.write {
-            println!(
+            r.say(format!(
                 "[WARN] write mode enabled for project {project}: ensure this key has BOTH `content:propose` and `content:submit` scopes in Profile > Signing keys"
-            );
+            ));
         } else {
-            println!("[PASS] project {project} configured in read-only mode");
+            r.say(format!(
+                "[PASS] project {project} configured in read-only mode"
+            ));
         }
     } else {
-        println!("[WARN] project UUID not set (--project or DYNODOC_PROJECT)");
+        r.say("[WARN] project UUID not set (--project or DYNODOC_PROJECT)");
     }
 
     if let (Some(base), Some(authority), Some(key), Some(project)) =
         (parsed_base, authority, loaded, args.project)
     {
-        failures += check_agent_access(base, authority, key, project).await;
+        failures += check_agent_access(&mut r, base, authority, key, project).await;
     }
 
     let confirm_found = args
@@ -155,29 +191,35 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
         .or_else(super::confirm::default_file);
     match confirm_found {
         Some(path) if path.is_file() => {
-            println!(
+            r.say(format!(
                 "[PASS] desktop confirmation channel found at {}",
                 path.display()
-            );
+            ));
         }
         _ => {
             if cfg!(windows) || cfg!(target_os = "macos") {
-                println!(
-                    "[PASS] native OS confirmation dialog available when desktop app is closed"
-                );
+                r.say("[PASS] native OS confirmation dialog available when desktop app is closed");
             } else {
                 let has_linux_dialog = command_exists("zenity") || command_exists("kdialog");
                 if has_linux_dialog {
-                    println!("[PASS] Linux dialog tool (zenity/kdialog) found on PATH");
+                    r.say("[PASS] Linux dialog tool (zenity/kdialog) found on PATH");
                 } else {
-                    println!(
-                        "[WARN] neither Dynodoc desktop app (mcp-confirm.json) nor zenity/kdialog found; --write calls will be declined"
-                    );
+                    r.say("[WARN] neither Dynodoc desktop app (mcp-confirm.json) nor zenity/kdialog found; --write calls will be declined");
                 }
             }
         }
     }
 
+    if r.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": failures == 0,
+                "failures": failures,
+                "checks": r.checks,
+            }))?
+        );
+    }
     anyhow::ensure!(failures == 0, "mcp doctor reported {failures} failure(s)");
     Ok(())
 }
@@ -186,6 +228,7 @@ pub async fn run_doctor(args: DoctorArgs<'_>) -> anyhow::Result<()> {
 /// and an answer from the agent routes. A key `dynodoc login` enrolled is a person's key, which the
 /// service never gives the content scopes (decision 026); say so instead of a bare 403.
 async fn check_agent_access(
+    r: &mut Report,
     base: reqwest::Url,
     authority: Uuid,
     key: crate::signing::SharedSigner,
@@ -196,33 +239,33 @@ async fn check_agent_access(
         match super::DeviceSession::new(base.clone(), project, authority, key, read.clone()) {
             Ok(session) => session,
             Err(err) => {
-                println!("[FAIL] device session: {err}");
+                r.say(format!("[FAIL] device session: {err}"));
                 return 1;
             }
         };
     let token = match session.obtain(&read).await {
         Ok((token, _)) => {
-            println!(
+            r.say(format!(
                 "[PASS] the key holds content:read on project {project} (device session issued)"
-            );
+            ));
             token
         }
         Err(engine_mcp::SessionError::Refused) => {
             // A person's key may still reach the project with a person scope: then it is one.
             let person = session.obtain(&["project:read".to_owned()]).await.is_ok();
             if person {
-                println!(
+                r.say(format!(
                     "[FAIL] this is a person's key (the kind `dynodoc login` enrols). A person's key can never read documents through MCP. Run `dynodoc login --agent` to enrol a separate AI agent key, grant it Read documents on project {project} in Profile > Signing keys, then run `dynodoc mcp setup` again."
-                );
+                ));
             } else {
-                println!(
+                r.say(format!(
                     "[FAIL] the key has no content:read grant on project {project}. For an AI agent key: Profile > Signing keys > Grant a project > Read documents. A key from plain `dynodoc login` is a person's key and can never read through MCP: run `dynodoc login --agent` for an agent key."
-                );
+                ));
             }
             return 1;
         }
         Err(_) => {
-            println!("[FAIL] device session for project {project}: the server could not be reached or did not answer");
+            r.say(format!("[FAIL] device session for project {project}: the server could not be reached or did not answer"));
             return 1;
         }
     };
@@ -242,22 +285,24 @@ async fn check_agent_access(
     let response = match answer {
         Ok(pending) => pending.await,
         Err(err) => {
-            println!("[FAIL] agent routes: {err}");
+            r.say(format!("[FAIL] agent routes: {err}"));
             return 1;
         }
     };
     match response {
-        Ok(r) if r.status().is_success() => {
-            println!("[PASS] the agent routes answer for project {project} (AI agents are on)");
+        Ok(resp) if resp.status().is_success() => {
+            r.say(format!(
+                "[PASS] the agent routes answer for project {project} (AI agents are on)"
+            ));
             0
         }
-        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
-            println!("[FAIL] this server does not serve the agent routes (its operator has the agent gateway off)");
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            r.say("[FAIL] this server does not serve the agent routes (its operator has the agent gateway off)");
             1
         }
-        Ok(r) => {
-            let status = r.status().as_u16();
-            let body = r.text().await.unwrap_or_default();
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
             let reason: String = serde_json::from_str::<Value>(&body)
                 .ok()
                 .and_then(|v| v["error"].as_str().map(str::to_owned))
@@ -265,13 +310,13 @@ async fn check_agent_access(
                 .chars()
                 .take(200)
                 .collect();
-            println!(
+            r.say(format!(
                 "[FAIL] the agent routes refused project {project} (HTTP {status}: {reason}). If AI agents are off for the project, an owner or manager turns them on in Project Settings > AI agents."
-            );
+            ));
             1
         }
         Err(err) => {
-            println!("[FAIL] agent routes unreachable: {err}");
+            r.say(format!("[FAIL] agent routes unreachable: {err}"));
             1
         }
     }

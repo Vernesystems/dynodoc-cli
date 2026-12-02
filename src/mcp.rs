@@ -112,7 +112,7 @@ pub(super) fn read_capped(path: &Path, cap: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub async fn run(options: Options) -> anyhow::Result<()> {
+pub async fn run(options: Options, json: bool) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("reading current working directory")?;
     let cfg = crate::config::Config::load_for(&cwd)?;
     let resolved_remote = options.remote.or_else(|| cfg.remote.map(PathBuf::from));
@@ -132,6 +132,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                     confirm_file: options.confirm_file.as_deref(),
                     allow_loopback_http: options.allow_loopback_http,
                     write,
+                    json,
                 })
                 .await
             }
@@ -222,7 +223,7 @@ struct State {
 }
 
 /// A project device session kept in memory for one agent key.
-struct DeviceSession {
+pub(crate) struct DeviceSession {
     http: reqwest::Client,
     base: Url,
     project: Uuid,
@@ -242,7 +243,7 @@ struct DeviceSession {
 }
 
 impl DeviceSession {
-    fn new(
+    pub(crate) fn new(
         base: Url,
         project: Uuid,
         authority: Uuid,
@@ -326,7 +327,10 @@ impl DeviceSession {
 
     /// One challenge and its answer. The challenge is checked against the independently
     /// configured installation, project, key and scopes before anything is signed.
-    async fn obtain(&self, scopes: &[String]) -> Result<(String, Duration), SessionError> {
+    pub(crate) async fn obtain(
+        &self,
+        scopes: &[String],
+    ) -> Result<(String, Duration), SessionError> {
         #[derive(Deserialize)]
         struct Issued {
             challenge: SessionChallenge,
