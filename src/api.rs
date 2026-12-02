@@ -3,8 +3,9 @@
 //! The CLI signs a project device session with the configured key (the same challenge and
 //! proof as `mcp` and sync), sends one `GET` below the pinned API base and prints the answer.
 //! The token stays in memory and is never printed. Only `GET` and the read scopes exist here:
-//! `project:read` and `history:read` with the person's key, or `content:read` with the AI
-//! agent's key (the two never mix in one session; the server refuses that too).
+//! `project:read`, `history:read` and `events:read` (a file's full edit history, granted
+//! explicitly) with the person's key, or `content:read` with the AI agent's key (the two never
+//! mix in one session; the server refuses that too).
 
 use std::{io::Write as _, path::PathBuf, time::Duration};
 
@@ -15,7 +16,12 @@ use uuid::Uuid;
 use crate::sync::http::Remote;
 
 /// Scopes a read may ask for. Every write scope is refused before anything is signed.
-const READ_SCOPES: [&str; 3] = ["project:read", "history:read", "content:read"];
+const READ_SCOPES: [&str; 4] = [
+    "project:read",
+    "history:read",
+    "events:read",
+    "content:read",
+];
 /// Largest answer printed.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
@@ -25,8 +31,9 @@ pub enum ApiAction {
     Get {
         /// Path relative to the API base, with an optional query (`projects/<id>/activity?limit=20`).
         path: String,
-        /// Read scope for the device session: project:read (default), history:read, or content:read
-        /// (an AI agent key). Repeat for several person scopes.
+        /// Read scope for the device session: project:read (default), history:read, events:read
+        /// (`projects/<id>/documents/<file>/events`), or content:read (an AI agent key). Repeat
+        /// for several person scopes.
         #[arg(long = "scope", value_name = "SCOPE")]
         scopes: Vec<String>,
         /// Pinned remote.json (defaults to the configured remote).
@@ -205,6 +212,10 @@ mod tests {
             ["history:read", "project:read"]
         );
         assert_eq!(
+            checked_scopes(vec!["project:read".into(), "events:read".into()]).unwrap(),
+            ["events:read", "project:read"]
+        );
+        assert_eq!(
             checked_scopes(vec!["content:read".into()]).unwrap(),
             ["content:read"]
         );
@@ -213,6 +224,7 @@ mod tests {
             vec!["history:review".to_owned()],
             vec!["content:propose".to_owned()],
             vec!["content:read".to_owned(), "project:read".to_owned()],
+            vec!["content:read".to_owned(), "events:read".to_owned()],
             vec!["admin".to_owned()],
         ] {
             assert!(checked_scopes(refused.clone()).is_err(), "{refused:?}");
