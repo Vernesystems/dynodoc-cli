@@ -289,6 +289,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
 
     let shown = json_stdout(&cli(&nested, &["show", "main"], &[]));
     assert_eq!(shown["commit"]["message"], "Initial commit");
+    assert_eq!(shown["address"], c0_addr);
 
     let default_log = json_stdout(&cli(&nested, &["log", "--json"], &[]));
     assert_eq!(default_log["head"], c0_addr);
@@ -319,6 +320,33 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
         &[("DYNODOC_KEY", key_str)],
     ));
     assert!(merged["commit"].as_str().unwrap().len() == 64);
+
+    // `status --json` describes each configured key without unlocking it.
+    json_stdout(&cli(
+        &nested,
+        &["config", "set", "agent_key", "missing-agent.der", "--json"],
+        &[],
+    ));
+    let status = json_stdout(&cli(
+        &nested,
+        &["status", "--json"],
+        &[("DYNODOC_KEY", key_str)],
+    ));
+    let keys = status["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{status}");
+    assert_eq!(keys[0]["slot"], "key");
+    assert_eq!(keys[0]["class"], "person");
+    assert_eq!(keys[0]["protection"], "unencrypted");
+    assert_eq!(keys[0]["public_key"].as_str().unwrap().len(), 64);
+    assert_eq!(keys[1]["slot"], "agent_key");
+    assert_eq!(keys[1]["class"], "agent");
+    assert_eq!(keys[1]["protection"], "missing");
+    assert!(keys[1]["public_key"].is_null());
+    json_stdout(&cli(
+        &nested,
+        &["config", "unset", "agent_key", "--json"],
+        &[],
+    ));
 
     // `dynodoc config set/show/unset` and `dynodoc remote add/show/remove`
     json_stdout(&cli(

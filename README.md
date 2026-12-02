@@ -69,6 +69,7 @@ what is missing.
 | `dynodoc config` | View or update settings (`show`, `set`, `unset` on local or `--global` config) |
 | `dynodoc device` | Manage encrypted Ed25519 signing keys (`keygen`, `public-key`, `protect`, `rotate`) |
 | `dynodoc mcp` | MCP server over stdio (7 read tools by default; 10 with `--write`), `setup`, `doctor` |
+| `dynodoc api get <path>` | One signed read of the server API (`--scope project:read`, `history:read`, or `content:read` with the agent key); prints the JSON, never the token |
 
 ### Advanced & Offline Verification
 | Command | Purpose |

@@ -18,6 +18,7 @@ use engine_shared::DocumentId;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod api;
 mod config;
 mod device;
 mod e2ee;
@@ -185,6 +186,12 @@ enum Command {
         /// Write a starter conflict-resolution JSON template when conflicts block the merge.
         #[arg(long)]
         write_template: Option<PathBuf>,
+    },
+    /// One read of the server's API with a project device session (`get <path>`); the token is
+    /// never printed. Read scopes and GET only.
+    Api {
+        #[command(subcommand)]
+        action: api::ApiAction,
     },
     /// Sign in to a Dynodoc server via browser (1-click device key enrollment + remote pin;
     /// `--agent` enrols a separate key for an AI agent).
@@ -554,6 +561,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Login(options) => login::run(options, json_output).await,
         Command::Remote { action } => remote::run(action, json_output),
+        Command::Api { action } => api::run(action, global_project).await,
         Command::Fetch {
             remote,
             key,
@@ -693,7 +701,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Config { action } => config::run(action, json_output),
         Command::Device { action } => device::run(action),
-        Command::Mcp(options) => mcp::run(options).await,
+        Command::Mcp(options) => mcp::run(options, json_output).await,
         Command::Repo { action } => {
             repository::run_repo_with_options(global_repo, global_project, action, json_output)
                 .await
