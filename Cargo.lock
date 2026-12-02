@@ -740,7 +740,7 @@ dependencies = [
 [[package]]
 name = "engine-agent"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff#070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=09157b18cad00023576747a3025b49e95aabad31#09157b18cad00023576747a3025b49e95aabad31"
 dependencies = [
  "engine-core",
  "engine-shared",
@@ -755,7 +755,7 @@ dependencies = [
 [[package]]
 name = "engine-core"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff#070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=09157b18cad00023576747a3025b49e95aabad31#09157b18cad00023576747a3025b49e95aabad31"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -787,7 +787,7 @@ dependencies = [
 [[package]]
 name = "engine-mcp"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff#070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=09157b18cad00023576747a3025b49e95aabad31#09157b18cad00023576747a3025b49e95aabad31"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -799,7 +799,7 @@ dependencies = [
 [[package]]
 name = "engine-shared"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff#070bf2ecaa20292eec9820d1a149e3f1e6bbe8ff"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?rev=09157b18cad00023576747a3025b49e95aabad31#09157b18cad00023576747a3025b49e95aabad31"
 dependencies = [
  "base64 0.22.1",
  "chrono",
