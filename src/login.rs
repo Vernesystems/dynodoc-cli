@@ -37,7 +37,7 @@ pub const DEFAULT_SERVER_URL: &str = "https://app.dynodoc.online";
 
 #[derive(Args)]
 pub struct Options {
-    /// Dynodoc server URL (defaults to saved remote, DYNODOC_URL, or https://app.dynodoc.online).
+    /// Dynodoc server URL (defaults to saved remote, `DYNODOC_URL`, or `https://app.dynodoc.online`).
     pub url: Option<String>,
     /// Enrol a key for an AI agent (MCP) instead of your own. It can only read and propose, and
     /// reads nothing until you grant it a project in the browser. Default key
