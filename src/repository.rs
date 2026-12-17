@@ -1138,6 +1138,13 @@ pub async fn run_status(
         }
     }
 
+    let staged_files: Vec<String> = discovered
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| crate::stage::load_stage(p).ok())
+        .map(|s| s.entries.keys().cloned().collect())
+        .unwrap_or_default();
+
     let key = cfg.resolve_key(None);
     if json_output {
         // Each configured key: the slot says its class (`key` is the person's own, `agent_key`
@@ -1168,6 +1175,7 @@ pub async fn run_status(
                 "branch": branch,
                 "head": head,
                 "branches": branch_count,
+                "staged": staged_files,
                 "remote": cfg.remote,
                 "key": key,
                 "agent_key": cfg.agent_key,
@@ -1197,6 +1205,9 @@ pub async fn run_status(
         if branch_count > 0 {
             println!("branches: {branch_count}");
         }
+        if !staged_files.is_empty() {
+            println!("staged:   {}", staged_files.join(", "));
+        }
         println!(
             "remote:   {}",
             cfg.remote
@@ -1206,7 +1217,7 @@ pub async fn run_status(
         println!(
             "key:      {}",
             key.as_deref().map_or_else(
-                || "(none — run `dynodoc device keygen`)".into(),
+                || "(none — run `dynodoc login <URL>`)".into(),
                 |p| p.display().to_string()
             )
         );
@@ -2123,26 +2134,44 @@ pub async fn run_with_json(
                     cursor,
                     all,
                 } => {
+                    let explicit_commit = commit.is_some();
                     let commit_spec = resolve_branch_default(commit);
-                    let commit_addr = resolve_commit_ref(&repo, &commit_spec).await?;
-                    let cursor_addr = match cursor {
-                        Some(c) => Some(address(c)?),
-                        None => None,
-                    };
-                    let result = local_log(
-                        &repo,
-                        project,
-                        &commit_addr,
-                        limit,
-                        cursor_addr.as_ref(),
-                        all,
-                    )
-                    .await?;
-                    if json_output {
-                        serde_json::to_value(&format_local_log_json(&result)?)?
-                    } else {
-                        text = Some(format_local_log_text(&result));
-                        serde_json::Value::Null
+                    match resolve_commit_ref(&repo, &commit_spec).await {
+                        Ok(commit_addr) => {
+                            let cursor_addr = match cursor {
+                                Some(c) => Some(address(c)?),
+                                None => None,
+                            };
+                            let result = local_log(
+                                &repo,
+                                project,
+                                &commit_addr,
+                                limit,
+                                cursor_addr.as_ref(),
+                                all,
+                            )
+                            .await?;
+                            if json_output {
+                                serde_json::to_value(&format_local_log_json(&result)?)?
+                            } else {
+                                text = Some(format_local_log_text(&result));
+                                serde_json::Value::Null
+                            }
+                        }
+                        Err(_) if !explicit_commit && repo.head(&commit_spec).await?.is_none() => {
+                            if json_output {
+                                serde_json::json!({
+                                    "branch": commit_spec,
+                                    "commits": []
+                                })
+                            } else {
+                                text = Some(format!(
+                                    "No commits yet on branch '{commit_spec}'. Stage files with `dynodoc add <file>` and commit with `dynodoc commit -m \"...\"`."
+                                ));
+                                serde_json::Value::Null
+                            }
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
                 Action::Branches => {
