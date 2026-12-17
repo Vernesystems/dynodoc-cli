@@ -40,9 +40,12 @@ pub struct Options {
     /// `~/.config/dynodoc/keys/agent.key`, saved as `agent_key` for `dynodoc mcp`.
     #[arg(long)]
     pub agent: bool,
-    /// Store the device key's wrapping secret in the OS keystore instead of a passphrase.
-    #[arg(long)]
+    /// Store the device key's wrapping secret in the OS keystore (now the default when available).
+    #[arg(long, conflicts_with = "passphrase")]
     pub keystore: bool,
+    /// Protect the new device key with a passphrase instead of the OS keystore.
+    #[arg(long, conflicts_with = "keystore")]
+    pub passphrase: bool,
     /// Path for the device key (defaults to `~/.config/dynodoc/keys/device.key`, or `agent.key` with `--agent`).
     #[arg(long, env = "DYNODOC_KEY")]
     pub key: Option<PathBuf>,
@@ -220,11 +223,10 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating key directory {}", parent.display()))?;
         }
-        let provider = if options.keystore {
-            Some(Provider::native()?)
-        } else {
-            None
-        };
+        let sources = Sources::current();
+        let explicit_passphrase =
+            options.passphrase || sources.file.is_some() || sources.env_file.is_some();
+        let want_keystore = options.keystore || !explicit_passphrase;
         if !json_output {
             eprintln!(
                 "Creating new encrypted {}key at {}...",
@@ -236,7 +238,31 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
                 key_path.display()
             );
         }
-        crate::device::keygen_file(&key_path, true, provider, &Sources::current())?;
+        if want_keystore {
+            match Provider::native() {
+                Ok(provider) => {
+                    if let Err(err) =
+                        crate::device::keygen_file(&key_path, true, Some(provider), &sources)
+                    {
+                        if options.keystore {
+                            return Err(err);
+                        }
+                        if !json_output {
+                            eprintln!(
+                                "Note: OS keystore unavailable ({err}); falling back to passphrase encryption."
+                            );
+                        }
+                        crate::device::keygen_file(&key_path, true, None, &sources)?;
+                    }
+                }
+                Err(err) if options.keystore => return Err(err),
+                Err(_) => {
+                    crate::device::keygen_file(&key_path, true, None, &sources)?;
+                }
+            }
+        } else {
+            crate::device::keygen_file(&key_path, true, None, &sources)?;
+        }
     }
 
     let signer = crate::signing::load_signer(&key_path)?;
@@ -355,7 +381,7 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
     // authority yet gets an empty key, which history sync refuses with an explanation.
     if started.authority_public_key.is_none() {
         eprintln!(
-            "Note: this server has no receipt authority installed yet. Sign-in and MCP work;              history sync (push, pull, fetch) waits until its operator installs one."
+            "Note: this server has no receipt authority installed yet. Sign-in and MCP work; history sync (push, pull, fetch) waits until its operator installs one."
         );
     }
     let remote = Remote {
@@ -544,6 +570,7 @@ mod tests {
                 url: Some(url),
                 agent: false,
                 keystore: false,
+                passphrase: false,
                 key: Some(key_path),
                 label: Some("test-cli".into()),
                 no_browser: true,
@@ -683,6 +710,7 @@ mod tests {
                 url: Some(url.clone()),
                 agent: true,
                 keystore: false,
+                passphrase: false,
                 key: Some(key_path.clone()),
                 label: None,
                 no_browser: true,

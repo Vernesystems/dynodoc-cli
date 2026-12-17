@@ -1,7 +1,7 @@
 //! Dynodoc user-facing CLI and MCP server.
 //!
 //! Everyday version control:
-//! - `init`, `status`, `log`, `show`, `diff`, `commit`, `branch`, `merge`
+//! - `init`, `clone`, `add`, `commit`, `status`, `log`, `show`, `diff`, `branch`, `merge`
 //!
 //! Connecting & syncing:
 //! - `login`, `remote`, `fetch`, `pull`, `push`
@@ -34,6 +34,7 @@ mod receipt;
 mod remote;
 mod repository;
 mod signing;
+mod stage;
 mod sync;
 mod token;
 mod transparency;
@@ -47,9 +48,11 @@ mod transparency;
 Quickstart:
   dynodoc login https://app.dynodoc.online
   dynodoc init
-  dynodoc status
+  dynodoc add report.docx notes.md
+  dynodoc commit -m \"Initial draft\"
   dynodoc log
-  dynodoc push --dry-run
+  dynodoc status
+  dynodoc clone https://app.dynodoc.online <project-uuid>
   dynodoc login --agent https://app.dynodoc.online   (an AI agent's own key)
   dynodoc mcp setup claude-code --project <project-uuid>"
 )]
@@ -88,7 +91,36 @@ struct Cli {
 enum Command {
     /// Initialize or verify the local repository (`.dynodoc/repo.sqlite`).
     Init,
-    /// Show local repository, branch head, pinned remote, and device key status.
+    /// Initialize a local workspace folder connected to a server and project UUID.
+    Clone {
+        /// Dynodoc server URL (e.g. `https://app.dynodoc.online`).
+        url: String,
+        /// Project UUID to connect.
+        project: Uuid,
+        /// Destination folder (defaults to `dynodoc-<project-prefix>`).
+        dir: Option<PathBuf>,
+        /// Branch name (defaults to `main`).
+        #[arg(long, env = "DYNODOC_BRANCH")]
+        branch: Option<String>,
+        /// Print the verification URL instead of opening the browser automatically.
+        #[arg(long)]
+        no_browser: bool,
+        /// Synthetic local tests only. HTTPS is required for non-loopback addresses.
+        #[arg(long)]
+        allow_loopback_http: bool,
+    },
+    /// Stage document files (`.docx`, `.md`, `.txt`, `.tex`, `.csv`, state `.json`) for commit.
+    Add {
+        /// File paths to stage (omit to list currently staged files).
+        paths: Vec<PathBuf>,
+        /// Unstage all currently staged files.
+        #[arg(long)]
+        reset: bool,
+        /// List currently staged files.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Show local repository, branch head, staged files, pinned remote, and device key status.
     Status,
     /// View first-parent commit history from the local repository.
     Log {
@@ -128,17 +160,26 @@ enum Command {
         #[arg(long)]
         archive: Option<PathBuf>,
     },
-    /// Sign and store a Commit JSON manifest.
+    /// Commit staged files (`-m "message"`) or sign a raw Commit JSON manifest (`--manifest` / `<manifest.json>`).
     Commit {
-        /// Path to the Commit JSON manifest.
-        manifest: PathBuf,
+        /// Commit message when committing staged files (automatically advances the current branch).
+        #[arg(short = 'm', long = "message", conflicts_with = "manifest_flag")]
+        message: Option<String>,
+        /// Path to a raw Commit JSON manifest (advanced plumbing mode).
+        #[arg(long = "manifest", value_name = "FILE")]
+        manifest_flag: Option<PathBuf>,
+        /// With `-m`: extra files to stage and commit; without `-m`: path to a Commit JSON manifest.
+        paths: Vec<PathBuf>,
         /// Ed25519 key file (defaults to `DYNODOC_KEY`, config, or `~/.config/dynodoc/keys/device.key`).
         #[arg(long, env = "DYNODOC_KEY")]
         key: Option<PathBuf>,
-        /// Atomically advance `--branch` (default `main`) to the new commit when its parent matches.
+        /// Atomically advance `--branch` (default `main`) when using a raw JSON manifest (on by default with `-m`).
         #[arg(long)]
         update_branch: bool,
-        /// Branch to advance when `--update-branch` is passed (defaults to `DYNODOC_BRANCH` or `main`).
+        /// With `-m`, store the signed commit without advancing the current branch head.
+        #[arg(long, conflicts_with = "update_branch")]
+        no_update_branch: bool,
+        /// Branch to advance (defaults to `DYNODOC_BRANCH` or `main`).
         #[arg(long, env = "DYNODOC_BRANCH")]
         branch: Option<String>,
     },
@@ -441,6 +482,29 @@ async fn run() -> anyhow::Result<()> {
             )
             .await
         }
+        Command::Clone {
+            url,
+            project,
+            dir,
+            branch,
+            no_browser,
+            allow_loopback_http,
+        } => {
+            stage::run_clone(
+                url,
+                project,
+                dir,
+                branch,
+                allow_loopback_http,
+                no_browser,
+                quiet_output,
+                json_output,
+            )
+            .await
+        }
+        Command::Add { paths, reset, list } => {
+            stage::run_add(global_repo, global_project, paths, reset, list, json_output).await
+        }
         Command::Status => repository::run_status(global_repo, global_project, json_output).await,
         Command::Log {
             commit,
@@ -494,23 +558,47 @@ async fn run() -> anyhow::Result<()> {
             .await
         }
         Command::Commit {
-            manifest,
+            message,
+            manifest_flag,
+            paths,
             key,
             update_branch,
+            no_update_branch,
             branch,
         } => {
-            repository::run_repo_with_options(
-                global_repo,
-                global_project,
-                repository::Action::Commit {
-                    manifest,
-                    key_flag: key,
-                    update_branch,
+            if let Some(msg) = message {
+                stage::run_message_commit(
+                    global_repo,
+                    global_project,
+                    msg,
+                    paths,
+                    key,
+                    !no_update_branch,
                     branch,
-                },
-                json_output,
-            )
-            .await
+                    json_output,
+                )
+                .await
+            } else {
+                let manifest = match manifest_flag {
+                    Some(m) => m,
+                    None if paths.len() == 1 => paths.into_iter().next().unwrap(),
+                    None => anyhow::bail!(
+                        "provide `-m \"<message>\"` to commit staged files, or `--manifest <file>` for a raw Commit JSON manifest"
+                    ),
+                };
+                repository::run_repo_with_options(
+                    global_repo,
+                    global_project,
+                    repository::Action::Commit {
+                        manifest,
+                        key_flag: key,
+                        update_branch,
+                        branch,
+                    },
+                    json_output,
+                )
+                .await
+            }
         }
         Command::Branch { name } => {
             let action = match name {
