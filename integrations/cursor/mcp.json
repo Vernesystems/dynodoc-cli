@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "dynodoc": {
+      "command": "dynodoc",
+      "args": [
+        "mcp",
+        "serve"
+      ]
+    }
+  }
+}

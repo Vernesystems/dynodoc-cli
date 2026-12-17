@@ -70,6 +70,8 @@ pub struct Options {
 
 #[derive(Subcommand)]
 pub enum McpAction {
+    /// Start the MCP stdio server (same as bare `dynodoc mcp`; read-only unless `--write`).
+    Serve,
     /// Check remote.json, server reachability, key unlock, the key's class and project grant, the
     /// agent routes, write scopes, and confirmation channel.
     Doctor,
@@ -122,10 +124,11 @@ pub async fn run(options: Options, json: bool) -> anyhow::Result<()> {
     let resolved_key = options.key.or(cfg.agent_key).or(cfg.key);
 
     if let Some(action) = options.action {
-        return match action {
+        match action {
+            McpAction::Serve => {}
             McpAction::Doctor => {
                 let write = options.write || write_from_environment();
-                setup::run_doctor(setup::DoctorArgs {
+                return setup::run_doctor(setup::DoctorArgs {
                     remote: resolved_remote.as_deref(),
                     project: resolved_project,
                     key: resolved_key.as_deref(),
@@ -134,21 +137,23 @@ pub async fn run(options: Options, json: bool) -> anyhow::Result<()> {
                     write,
                     json,
                 })
-                .await
+                .await;
             }
             McpAction::Setup {
                 client,
                 dry_run,
                 write,
-            } => setup::run_setup(
-                client,
-                dry_run,
-                write || options.write,
-                resolved_remote.as_deref(),
-                resolved_project,
-                resolved_key.as_deref(),
-            ),
-        };
+            } => {
+                return setup::run_setup(
+                    client,
+                    dry_run,
+                    write || options.write,
+                    resolved_remote.as_deref(),
+                    resolved_project,
+                    resolved_key.as_deref(),
+                );
+            }
+        }
     }
 
     let remote_path = resolved_remote

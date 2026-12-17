@@ -1,0 +1,3 @@
+[mcp_servers.dynodoc]
+command = "dynodoc"
+args = ["mcp", "serve"]

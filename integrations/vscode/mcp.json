@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "dynodoc": {
+      "type": "stdio",
+      "command": "dynodoc",
+      "args": [
+        "mcp",
+        "serve"
+      ]
+    }
+  }
+}

@@ -18,6 +18,7 @@ use clap::Args;
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -26,14 +27,17 @@ use crate::config::Config;
 use crate::keystore::Provider;
 use crate::passphrase::Sources;
 use crate::sync::http::Remote;
+use crate::ui::Ui;
 
 const DOMAIN: &[u8] = b"dynodoc.cli-login\0v1\0";
 /// Where a Dynodoc web server relays the engine API for device-key clients.
 const DEVICE_API: &str = "api/device/";
+/// Default cloud server URL used when no URL, saved remote, or `DYNODOC_URL` is configured.
+pub const DEFAULT_SERVER_URL: &str = "https://app.dynodoc.online";
 
 #[derive(Args)]
 pub struct Options {
-    /// Dynodoc server URL, as opened in the browser (e.g. `https://app.dynodoc.online`). Defaults to the configured remote.
+    /// Dynodoc server URL (defaults to saved remote, DYNODOC_URL, or https://app.dynodoc.online).
     pub url: Option<String>,
     /// Enrol a key for an AI agent (MCP) instead of your own. It can only read and propose, and
     /// reads nothing until you grant it a project in the browser. Default key
@@ -53,7 +57,7 @@ pub struct Options {
     #[arg(long)]
     pub label: Option<String>,
     /// Print the verification URL instead of opening the browser automatically.
-    #[arg(long)]
+    #[arg(long = "no-open", visible_alias = "no-browser")]
     pub no_browser: bool,
     /// Synthetic local tests only. HTTPS is required for non-loopback addresses.
     #[arg(long)]
@@ -176,28 +180,49 @@ fn refused(status: StatusCode, body: &str, key_path: &Path, agent: bool) -> anyh
     anyhow!("login failed ({status}): {reason}")
 }
 
+/// Resolve the server URL for `dynodoc login`:
+/// explicit `[URL]` > saved remote in config > `DYNODOC_URL` > `https://app.dynodoc.online`.
+pub(crate) fn resolve_login_url(
+    explicit: Option<String>,
+    cfg_remote: Option<&str>,
+    env_url: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(u) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Ok(u);
+    }
+    if let Some(r) = cfg_remote.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(r);
+        if p.is_file() {
+            let bytes = std::fs::read(p)?;
+            let remote: Remote = serde_json::from_slice(&bytes)?;
+            return Ok(remote.url);
+        }
+        return Ok(r.to_owned());
+    }
+    if let Some(u) = env_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(u.to_owned());
+    }
+    Ok(DEFAULT_SERVER_URL.to_owned())
+}
+
+fn should_open_browser(
+    no_browser: bool,
+    is_tty: bool,
+    is_ssh: bool,
+    is_ci: bool,
+    json_output: bool,
+) -> bool {
+    !no_browser && is_tty && !is_ssh && !is_ci && !json_output
+}
+
 pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("reading current working directory")?;
     let cfg = Config::load_for(&cwd)?;
+    let ui_err = Ui::stderr();
+    let ui_out = Ui::stdout();
 
-    let raw_url = match options.url {
-        Some(u) => u,
-        None => match cfg.remote.as_deref() {
-            Some(r) => {
-                let p = std::path::Path::new(r);
-                if p.is_file() {
-                    let bytes = std::fs::read(p)?;
-                    let remote: Remote = serde_json::from_slice(&bytes)?;
-                    remote.url
-                } else {
-                    r.to_owned()
-                }
-            }
-            None => {
-                anyhow::bail!("server URL is required: `dynodoc login https://app.dynodoc.online`")
-            }
-        },
-    };
+    let env_url = std::env::var("DYNODOC_URL").ok();
+    let raw_url = resolve_login_url(options.url, cfg.remote.as_deref(), env_url.as_deref())?;
 
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -312,27 +337,42 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
 
     // On stderr even with --json (stdout carries only the result): the person needs both to
     // compare them with what the approval page shows.
-    eprintln!("\n! One-time pairing code: {}", started.user_code);
-    eprintln!(
-        "  Key fingerprint:       {}",
-        key_fingerprint(&public_key_hex)
-    );
+    let fp = key_fingerprint(&public_key_hex);
+    let mut rows: Vec<(&str, String)> = vec![
+        ("Pairing code", ui_err.accent(&started.user_code)),
+        ("Key fingerprint", ui_err.bold(&fp)),
+    ];
     if options.agent {
-        eprintln!("  Key class:             AI agent (reads nothing until you grant it a project)");
+        rows.push((
+            "Key class",
+            "AI agent (reads nothing until you grant it a project)".into(),
+        ));
     }
     // The receipt key this login pins (trust on first use over HTTPS): shown in full so it can
     // be compared with the key the operator publishes (docs RECEIPT-AUTHORITY-DECISION).
     if let Some(receipt) = &started.authority_public_key {
-        eprintln!(
-            "  Receipt authority key: {receipt} (compare with your operator's published key)"
-        );
+        rows.push((
+            "Receipt authority",
+            format!("{receipt} (compare with your operator's published key)"),
+        ));
     }
-    eprintln!("  Check that the browser shows the same code and fingerprint, then approve.");
-    eprintln!("  Open in your browser:  {verify_url}\n");
+    rows.push(("Verify URL", ui_err.cyan(&verify_url)));
+    eprintln!();
+    eprintln!(
+        "{}",
+        ui_err.kv_panel(Some("Approve sign-in in your browser"), &rows)
+    );
+    eprintln!(
+        "  {}",
+        ui_err.hint("Check that the browser shows the same pairing code and fingerprint.")
+    );
+    eprintln!();
 
     let is_ssh =
         std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
-    if !options.no_browser && !is_ssh {
+    let is_ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let is_tty = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    if should_open_browser(options.no_browser, is_tty, is_ssh, is_ci, json_output) {
         let _ = open_browser(&verify_url);
     }
 
@@ -428,21 +468,45 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
             .map_or_else(|| "enrolled".into(), |u| u.to_string());
         let who = approved.email.as_deref().unwrap_or("account");
         if class == "agent" {
-            println!("AI agent key {key_id} connected for {who}.");
             println!(
-                "It reads nothing yet. In the browser, open Profile > Signing keys, choose Grant a \
-                 project on this key and turn on Read documents. Then:\n  \
-                 dynodoc mcp setup claude-code --project <project-uuid>\n  \
-                 dynodoc mcp doctor --project <project-uuid>"
+                "{}",
+                ui_out.ok(&format!("AI agent key {key_id} connected for {who}"))
             );
+            println!(
+                "  {}",
+                ui_out.hint(
+                    "Grant this key Read documents in Profile > Signing keys before connecting your AI client."
+                )
+            );
+            println!("  {}", ui_out.next_step("dynodoc agent connect all"));
+            println!("  {}", ui_out.next_step("dynodoc doctor"));
         } else {
             println!(
-                "Signed in as {who} (key {key_id}, access: {}).",
-                approved.project_access.as_deref().unwrap_or("granted")
+                "{}",
+                ui_out.ok(&format!(
+                    "Signed in as {who} (key {key_id}, access: {})",
+                    approved.project_access.as_deref().unwrap_or("granted")
+                ))
             );
+            println!(
+                "{}",
+                ui_out.kv_panel(
+                    None,
+                    &[
+                        ("server", base.as_str().to_owned()),
+                        ("key", key_path.display().to_string()),
+                    ]
+                )
+            );
+            println!("  {}", ui_out.next_step("dynodoc doctor"));
         }
         if approved.reused {
-            println!("This key was already connected to your account; nothing new was enrolled.");
+            println!(
+                "{}",
+                ui_out.info(
+                    "This key was already connected to your account; nothing new was enrolled."
+                )
+            );
         }
     }
 
@@ -453,7 +517,7 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
+            .args(["/C", "start", "", url])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -738,5 +802,43 @@ mod tests {
         // No receipt authority on this server: still pinned (MCP needs it), with no key.
         assert!(remote.public_key.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_url_defaults_precedence_and_browser_guard() {
+        assert_eq!(
+            resolve_login_url(
+                Some("https://explicit.example".into()),
+                Some("https://cfg.example"),
+                Some("https://env.example"),
+            )
+            .unwrap(),
+            "https://explicit.example"
+        );
+        assert_eq!(
+            resolve_login_url(
+                None,
+                Some("https://cfg.example"),
+                Some("https://env.example")
+            )
+            .unwrap(),
+            "https://cfg.example"
+        );
+        assert_eq!(
+            resolve_login_url(None, None, Some("https://env.example")).unwrap(),
+            "https://env.example"
+        );
+        assert_eq!(
+            resolve_login_url(None, None, None).unwrap(),
+            DEFAULT_SERVER_URL
+        );
+
+        // Browser opens ONLY in interactive local TTY human runs without --no-open.
+        assert!(should_open_browser(false, true, false, false, false));
+        assert!(!should_open_browser(true, true, false, false, false));
+        assert!(!should_open_browser(false, false, false, false, false));
+        assert!(!should_open_browser(false, true, true, false, false));
+        assert!(!should_open_browser(false, true, false, true, false));
+        assert!(!should_open_browser(false, true, false, false, true));
     }
 }
