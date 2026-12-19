@@ -272,31 +272,31 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         id: PaletteCommandId::FetchServer,
         label: "Load server files & activity",
-        hint: "Read project files and recent team events via signed device session",
+        hint: "Fetch project files & recent team events",
         shortcut: "f",
     },
     PaletteCommand {
         id: PaletteCommandId::InitRepo,
         label: "Initialize local repository",
-        hint: "Create .dynodoc/repo.sqlite in the current folder",
+        hint: "Create .dynodoc/repo.sqlite in this folder",
         shortcut: "i",
     },
     PaletteCommand {
         id: PaletteCommandId::ConnectAllAgents,
         label: "Connect all detected AI agents",
-        hint: "Configure read-only Dynodoc MCP across installed coding agents",
+        hint: "Configure read-only MCP across local agents",
         shortcut: "A",
     },
     PaletteCommand {
         id: PaletteCommandId::DoctorLive,
         label: "Run live doctor checks",
-        hint: "Probe keystore, keys, server /healthz, repo, and AI agents",
+        hint: "Probe keystore, keys, server & AI agents",
         shortcut: "r",
     },
     PaletteCommand {
         id: PaletteCommandId::ToggleTheme,
-        label: "Switch color theme (auto / dark / light)",
-        hint: "Toggle Paper & Ink light and Restrained Slate dark",
+        label: "Switch color theme",
+        hint: "Cycle auto / dark (Slate) / light (Paper)",
         shortcut: "t",
     },
     PaletteCommand {
@@ -2400,7 +2400,7 @@ fn split_two(area: Rect, left_pct: u16, right_pct: u16) -> std::rc::Rc<[Rect]> {
 }
 
 fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
-    let cols = split_two(area, 46, 54);
+    let cols = split_two(area, 43, 57);
     let snap = &app.snapshot;
 
     let repo_str = snap
@@ -2488,28 +2488,27 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) 
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled("Actions: ", Style::default().fg(st.muted())),
             Span::styled(
                 "[a]",
                 Style::default()
                     .fg(st.accent())
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(" stage  "),
+            Span::raw(" stage · "),
             Span::styled(
                 "[u]",
                 Style::default()
                     .fg(st.accent())
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(" unstage  "),
+            Span::raw(" unstage · "),
             Span::styled(
                 "[c]",
                 Style::default()
                     .fg(st.accent())
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(" commit  "),
+            Span::raw(" commit · "),
             Span::styled(
                 "[s]",
                 Style::default()
@@ -2568,29 +2567,38 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) 
         let rows: Vec<Row<'_>> = snap
             .staged
             .iter()
-            .map(|(path, entry)| {
+            .enumerate()
+            .map(|(idx, (path, entry))| {
                 let s = entry.state.as_str();
+                let is_sel = idx == app.staged_idx;
+                let row_st = if is_sel {
+                    st.selection_style()
+                } else {
+                    Style::default()
+                };
+                let state_st = if is_sel {
+                    row_st
+                } else {
+                    Style::default().fg(st.muted())
+                };
                 Row::new(vec![
                     Cell::from(Line::from(vec![
                         st.doc_chip(path),
-                        Span::raw(format!(" {path}")),
+                        Span::styled(format!(" {path}"), row_st),
                     ])),
-                    Cell::from(entry.kind.clone()),
-                    Cell::from(entry.blocks.to_string()),
-                    Cell::from(Span::styled(
-                        s[..s.len().min(10)].to_owned(),
-                        Style::default().fg(st.muted()),
-                    )),
+                    Cell::from(Span::styled(entry.kind.clone(), row_st)),
+                    Cell::from(Span::styled(entry.blocks.to_string(), row_st)),
+                    Cell::from(Span::styled(s[..s.len().min(10)].to_owned(), state_st)),
                 ])
             })
             .collect();
         let table = Table::new(
             rows,
             [
-                Constraint::Percentage(50),
-                Constraint::Percentage(18),
-                Constraint::Percentage(12),
-                Constraint::Percentage(20),
+                Constraint::Min(28),
+                Constraint::Length(12),
+                Constraint::Length(6),
+                Constraint::Length(10),
             ],
         )
         .header(
@@ -2600,8 +2608,7 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) 
                     .add_modifier(Modifier::BOLD),
             ),
         )
-        .block(st.pane_block(format!("Staged Files ({})", snap.staged.len()), true))
-        .row_highlight_style(st.selection_style());
+        .block(st.pane_block(format!("Staged Files ({})", snap.staged.len()), true));
         let mut state = TableState::default().with_selected(Some(app.staged_idx));
         frame.render_stateful_widget(table, cols[1], &mut state);
     }
@@ -3449,7 +3456,7 @@ fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiSty
         }
         Prompt::CommandPalette { query, selected } => {
             let matches = App::filtered_palette_commands(query);
-            let popup = centered_rect(68, 17, area);
+            let popup = centered_rect(82, 17, area);
             frame.render_widget(Clear, popup);
 
             let block = st.modal_block("Command Palette");
@@ -3486,7 +3493,7 @@ fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiSty
                 .map(|c| {
                     ListItem::new(Line::from(vec![
                         Span::styled(
-                            format!(" {:<32} ", c.label),
+                            format!(" {:<31} ", c.label),
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
