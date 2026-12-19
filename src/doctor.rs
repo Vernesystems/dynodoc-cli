@@ -91,7 +91,7 @@ pub async fn run(
         );
     } else {
         let ui = Ui::stdout();
-        println!("{}", ui.heading("Dynodoc Doctor"));
+        println!("{}", ui.brand_header("Doctor"));
         println!();
         let label_width = checks.iter().map(|c| c.label.len()).max().unwrap_or(0);
         for c in &checks {

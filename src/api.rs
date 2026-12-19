@@ -195,6 +195,45 @@ pub(crate) async fn fetch(
     Ok(body)
 }
 
+/// Convenience helper for in-process `project:read` GET calls (used by the built-in TUI).
+pub(crate) async fn fetch_project_read(
+    cwd: &std::path::Path,
+    project: Uuid,
+    path: &str,
+    allow_loopback_http: bool,
+) -> anyhow::Result<Vec<u8>> {
+    let path = checked_path(path)?;
+    let cfg = crate::config::Config::load_for(cwd)?;
+    let remote_path = cfg
+        .remote
+        .as_deref()
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("no remote configured — sign in first"))?;
+    let remote: Remote = serde_json::from_slice(
+        &crate::mcp::read_capped(&remote_path, 8192)
+            .with_context(|| format!("cannot read remote file {}", remote_path.display()))?,
+    )
+    .context("the remote file is not valid")?;
+    ensure!(
+        remote.version == 1 && !remote.authority.is_nil(),
+        "invalid remote scope/version"
+    );
+    let base = engine_mcp::parse_base(&remote.url, allow_loopback_http)?;
+    let key_path = cfg
+        .resolve_key(None)
+        .ok_or_else(|| anyhow!("no signing key configured — sign in first"))?;
+    let signer = crate::signing::SharedSigner::load(&key_path)?;
+    let scopes = vec!["project:read".to_owned()];
+    let session = crate::mcp::DeviceSession::new(
+        base.clone(),
+        project,
+        remote.authority,
+        signer,
+        scopes.clone(),
+    )?;
+    fetch(&session, &base, &scopes, path).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

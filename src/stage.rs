@@ -1214,6 +1214,29 @@ async fn head_files_for_branch(
     Ok((Some(head.commit), signed.commit.files))
 }
 
+/// Whether a lowercase file extension is supported for staging by `dynodoc add`.
+pub(crate) fn is_supported_doc_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "rtf"
+            | "html"
+            | "htm"
+            | "csv"
+            | "tsv"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "tex"
+            | "json"
+    )
+}
+
 /// Stage files into the local repository object store and `.dynodoc/stage.json`.
 pub async fn run_add(
     repo_opt: Option<PathBuf>,
@@ -1252,7 +1275,7 @@ pub async fn run_add(
                 .map(|(path, entry)| {
                     let s = entry.state.as_str();
                     vec![
-                        path.clone(),
+                        format!("{} {}", ui.doc_chip(path), path),
                         entry.kind.clone(),
                         format!("{}", entry.blocks),
                         ui.dim(&s[..s.len().min(12)]),
@@ -1363,6 +1386,19 @@ pub(crate) async fn stage_files_quiet(
     let (repo_path, project, cwd) = resolve_existing_repo(repo_opt, project_opt).await?;
     let mut index = load_stage(&repo_path)?;
     stage_paths_into(&repo_path, project, &cwd, paths, &mut index).await
+}
+
+/// Clear all staged files without printing to stdout (used by the interactive TUI).
+pub(crate) async fn unstage_all_quiet(
+    repo_opt: Option<PathBuf>,
+    project_opt: Option<Uuid>,
+) -> anyhow::Result<usize> {
+    let (repo_path, _project, _cwd) = resolve_existing_repo(repo_opt, project_opt).await?;
+    let mut index = load_stage(&repo_path)?;
+    let removed = index.entries.len();
+    index.entries.clear();
+    save_stage(&repo_path, &index)?;
+    Ok(removed)
 }
 
 /// Commit staged files without printing to stdout (used by the interactive TUI).
