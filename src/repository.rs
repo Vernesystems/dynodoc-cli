@@ -1184,6 +1184,8 @@ pub async fn run_status(
         );
     } else {
         let ui = crate::ui::Ui::stdout();
+        println!("{}", ui.brand_header("workspace status"));
+        println!();
         let repo_display = discovered.as_deref().filter(|p| p.is_file()).map_or_else(
             || ui.yellow("(not initialized)"),
             |p| p.display().to_string(),
@@ -1655,16 +1657,20 @@ pub async fn run_with_json(
 
             let out = serde_json::to_value(&report)?;
             if !json_output {
+                let ui = crate::ui::Ui::stdout();
                 text = Some(if report.is_identical {
                     format!(
-                        "Files are identical: {} ({}) == {} ({})\n",
-                        resolved_path_a,
-                        commit_a_addr.as_str(),
-                        resolved_path_b,
-                        commit_b_addr.as_str()
+                        "{}\n",
+                        ui.info(&format!(
+                            "Files are identical: {} ({}) == {} ({})",
+                            resolved_path_a,
+                            commit_a_addr.as_str(),
+                            resolved_path_b,
+                            commit_b_addr.as_str()
+                        ))
                     )
                 } else {
-                    report.unified_diff.clone()
+                    ui.colorize_diff(&report.unified_diff)
                 });
             }
             (out, None)

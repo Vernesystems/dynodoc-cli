@@ -1,8 +1,14 @@
 //! Built-in full-screen interactive terminal UI (`dynodoc tui`, or bare `dynodoc` on a TTY).
 //!
+//! Styled with Dynodoc's adaptive Paper & Ink (light) / Restrained Slate (dark) design tokens
+//! shared with [`crate::ui`]: rounded focused panes, tinted status pills, document-family chips,
+//! split/unified block-level diff viewer, interactive workspace file picker, live remote files &
+//! activity panel, AI agent connectors, doctor checks, and a `Ctrl+K` command palette.
+//!
 //! Uses `ratatui` + `crossterm` with a strict terminal drop guard + panic hook so raw mode and
 //! the alternate screen are always restored cleanly on exit, error, or panic.
 
+use std::collections::BTreeSet;
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,37 +20,44 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use engine_core::repository::local::LocalRepository;
+use engine_core::{repository::local::LocalRepository, shared_checkpoint::Address};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
-        Tabs, Wrap,
+        Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table,
+        TableState, Tabs, Wrap,
     },
     Frame, Terminal,
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::agent::AgentStatus;
 use crate::doctor::{Check, CheckStatus};
 use crate::stage::StagedFile;
+use crate::ui::{
+    detect_color_profile, detect_theme_is_dark, palette_for, ColorProfile, DocKind, Palette,
+    PillKind, Rgb, ThemeMode,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Overview = 0,
     History = 1,
-    Projects = 2,
-    Agents = 3,
-    Doctor = 4,
+    Diff = 2,
+    Projects = 3,
+    Agents = 4,
+    Doctor = 5,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::History,
+        Tab::Diff,
         Tab::Projects,
         Tab::Agents,
         Tab::Doctor,
@@ -54,9 +67,10 @@ impl Tab {
         match self {
             Self::Overview => "1 Overview",
             Self::History => "2 History",
-            Self::Projects => "3 Projects",
-            Self::Agents => "4 AI Agents",
-            Self::Doctor => "5 Doctor",
+            Self::Diff => "3 Diff",
+            Self::Projects => "4 Projects",
+            Self::Agents => "5 AI Agents",
+            Self::Doctor => "6 Doctor",
         }
     }
 
@@ -76,6 +90,28 @@ pub enum BannerKind {
     Err,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffMode {
+    Split,
+    Unified,
+}
+
+impl DiffMode {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Split => Self::Unified,
+            Self::Unified => Self::Split,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Unified => "unified",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitSummary {
     pub address: String,
@@ -84,6 +120,60 @@ pub struct CommitSummary {
     pub date: String,
     pub message: String,
     pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceFile {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub staged: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDiffView {
+    pub path: String,
+    pub from_short: String,
+    pub to_short: String,
+    pub is_identical: bool,
+    pub summary: String,
+    pub unified_lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitDiffState {
+    pub commit_short: String,
+    pub commit_message: String,
+    pub files: Vec<FileDiffView>,
+    pub file_idx: usize,
+    pub scroll: u16,
+    pub mode: DiffMode,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ServerFileSummary {
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct TeamActivityItem {
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub actor_name: String,
+    #[serde(default)]
+    pub document_title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub by_agent: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,16 +192,133 @@ pub struct WorkspaceSnapshot {
     pub head_commit: Option<String>,
     pub branches: Vec<(String, String)>,
     pub staged: Vec<(String, StagedFile)>,
+    pub workspace_files: Vec<WorkspaceFile>,
     pub commits: Vec<CommitSummary>,
     pub agents: Vec<AgentStatus>,
     pub doctor_checks: Vec<Check>,
+    pub server_files: Vec<ServerFileSummary>,
+    pub team_activity: Vec<TeamActivityItem>,
+    pub server_loaded: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteCommandId {
+    Login,
+    Sync,
+    Stage,
+    UnstageAll,
+    Commit,
+    DiffSelected,
+    InitRepo,
+    Clone,
+    FetchServer,
+    ConnectAllAgents,
+    DoctorLive,
+    ToggleTheme,
+    Help,
+    Quit,
+}
+
+struct PaletteCommand {
+    id: PaletteCommandId,
+    label: &'static str,
+    hint: &'static str,
+    shortcut: &'static str,
+}
+
+const PALETTE_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand {
+        id: PaletteCommandId::Stage,
+        label: "Stage document file",
+        hint: "Pick a workspace file or enter a path to stage",
+        shortcut: "a",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::Commit,
+        label: "Commit staged files",
+        hint: "Sign a new local commit on the current branch",
+        shortcut: "c",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::Sync,
+        label: "Sync current branch",
+        hint: "Pull remote updates and push local commits",
+        shortcut: "s",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::DiffSelected,
+        label: "Diff selected commit",
+        hint: "Inspect block-level split/unified changes",
+        shortcut: "d",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::UnstageAll,
+        label: "Unstage all files",
+        hint: "Clear all entries from the staging index",
+        shortcut: "u",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::Login,
+        label: "Sign in with browser",
+        hint: "Enroll OS-keystore device key & pin server",
+        shortcut: "l",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::Clone,
+        label: "Clone remote project",
+        hint: "Connect a project UUID into a local folder",
+        shortcut: "C",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::FetchServer,
+        label: "Load server files & activity",
+        hint: "Read project files and recent team events via signed device session",
+        shortcut: "f",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::InitRepo,
+        label: "Initialize local repository",
+        hint: "Create .dynodoc/repo.sqlite in the current folder",
+        shortcut: "i",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ConnectAllAgents,
+        label: "Connect all detected AI agents",
+        hint: "Configure read-only Dynodoc MCP across installed coding agents",
+        shortcut: "A",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::DoctorLive,
+        label: "Run live doctor checks",
+        hint: "Probe keystore, keys, server /healthz, repo, and AI agents",
+        shortcut: "r",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ToggleTheme,
+        label: "Switch color theme (auto / dark / light)",
+        hint: "Toggle Paper & Ink light and Restrained Slate dark",
+        shortcut: "t",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::Help,
+        label: "Keyboard shortcuts",
+        hint: "Show all navigation and action shortcuts",
+        shortcut: "?",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::Quit,
+        label: "Quit Dynodoc",
+        hint: "Exit interactive terminal UI cleanly",
+        shortcut: "q",
+    },
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompt {
     None,
     StageFile {
         input: String,
+        selected: usize,
     },
     CommitMessage {
         input: String,
@@ -125,6 +332,11 @@ pub enum Prompt {
         dir: String,
         field: usize,
     },
+    CommandPalette {
+        query: String,
+        selected: usize,
+    },
+    Help,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +344,7 @@ pub enum PendingAction {
     None,
     InitRepo,
     StageFile(String),
+    UnstageAll,
     Commit(String),
     Sync,
     LoginBrowser(String),
@@ -140,20 +353,262 @@ pub enum PendingAction {
         project: String,
         dir: String,
     },
+    LoadCommitDiff(usize),
+    FetchServerOverview,
     ConnectAgent(String),
+    ConnectAllAgents,
     DisconnectAgent(String),
     RefreshDoctorLive,
     RefreshAll,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TuiStyle {
+    profile: ColorProfile,
+    palette: Palette,
+}
+
+impl TuiStyle {
+    fn new(profile: ColorProfile, theme_mode: ThemeMode) -> Self {
+        Self {
+            profile,
+            palette: palette_for(detect_theme_is_dark(theme_mode)),
+        }
+    }
+
+    fn rgb(&self, c: Rgb, ansi: Color) -> Color {
+        match self.profile {
+            ColorProfile::Plain => Color::Reset,
+            ColorProfile::Ansi16 => ansi,
+            ColorProfile::TrueColor => Color::Rgb(c.0, c.1, c.2),
+        }
+    }
+
+    fn accent(&self) -> Color {
+        self.rgb(self.palette.accent, Color::Cyan)
+    }
+
+    fn focus(&self) -> Color {
+        self.rgb(self.palette.focus, Color::Cyan)
+    }
+
+    fn muted(&self) -> Color {
+        self.rgb(self.palette.muted, Color::DarkGray)
+    }
+
+    fn border(&self) -> Color {
+        self.rgb(self.palette.border, Color::DarkGray)
+    }
+
+    fn ok(&self) -> Color {
+        self.rgb(self.palette.ok, Color::Green)
+    }
+
+    fn warn(&self) -> Color {
+        self.rgb(self.palette.warn, Color::Yellow)
+    }
+
+    fn selection_style(&self) -> Style {
+        match self.profile {
+            ColorProfile::TrueColor => Style::default()
+                .bg(Color::Rgb(
+                    self.palette.sel_bg.0,
+                    self.palette.sel_bg.1,
+                    self.palette.sel_bg.2,
+                ))
+                .add_modifier(Modifier::BOLD),
+            _ => Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        }
+    }
+
+    fn brand_span(&self, text: &str) -> Span<'static> {
+        match self.profile {
+            ColorProfile::TrueColor => Span::styled(
+                text.to_owned(),
+                Style::default()
+                    .fg(Color::Rgb(
+                        self.palette.on_solid.0,
+                        self.palette.on_solid.1,
+                        self.palette.on_solid.2,
+                    ))
+                    .bg(Color::Rgb(
+                        self.palette.brand_bg.0,
+                        self.palette.brand_bg.1,
+                        self.palette.brand_bg.2,
+                    ))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ColorProfile::Ansi16 => Span::styled(
+                text.to_owned(),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ColorProfile::Plain => Span::styled(
+                text.to_owned(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        }
+    }
+
+    fn pill(&self, kind: PillKind, label: &str) -> Span<'static> {
+        let padded = format!(" {label} ");
+        let (fg, bg, ansi) = match kind {
+            PillKind::Ok => (
+                self.palette.pill_ok_fg,
+                self.palette.pill_ok_bg,
+                Color::Green,
+            ),
+            PillKind::Info => (
+                self.palette.pill_info_fg,
+                self.palette.pill_info_bg,
+                Color::Cyan,
+            ),
+            PillKind::Warn => (
+                self.palette.pill_warn_fg,
+                self.palette.pill_warn_bg,
+                Color::Yellow,
+            ),
+            PillKind::Bad => (
+                self.palette.pill_bad_fg,
+                self.palette.pill_bad_bg,
+                Color::Red,
+            ),
+            PillKind::Agent => (
+                self.palette.pill_agent_fg,
+                self.palette.pill_agent_bg,
+                Color::Green,
+            ),
+            PillKind::Neutral => (
+                self.palette.pill_neu_fg,
+                self.palette.pill_neu_bg,
+                Color::DarkGray,
+            ),
+        };
+        match self.profile {
+            ColorProfile::TrueColor => Span::styled(
+                padded,
+                Style::default()
+                    .fg(Color::Rgb(fg.0, fg.1, fg.2))
+                    .bg(Color::Rgb(bg.0, bg.1, bg.2))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ColorProfile::Ansi16 => Span::styled(
+                padded,
+                Style::default().fg(ansi).add_modifier(Modifier::BOLD),
+            ),
+            ColorProfile::Plain => Span::raw(format!("[{label}]")),
+        }
+    }
+
+    fn doc_chip(&self, path: &str) -> Span<'static> {
+        let kind = DocKind::of(path);
+        let glyph = format!(" {} ", kind.glyph());
+        match (self.profile, kind.chip_color(&self.palette)) {
+            (ColorProfile::TrueColor, Some(bg)) => Span::styled(
+                glyph,
+                Style::default()
+                    .fg(Color::Rgb(
+                        self.palette.on_solid.0,
+                        self.palette.on_solid.1,
+                        self.palette.on_solid.2,
+                    ))
+                    .bg(Color::Rgb(bg.0, bg.1, bg.2))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            (ColorProfile::Ansi16, Some(_)) => Span::styled(
+                glyph,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            _ => Span::styled(glyph, Style::default().fg(self.muted())),
+        }
+    }
+
+    fn diff_add_style(&self) -> Style {
+        match self.profile {
+            ColorProfile::TrueColor => Style::default()
+                .fg(Color::Rgb(
+                    self.palette.add_fg.0,
+                    self.palette.add_fg.1,
+                    self.palette.add_fg.2,
+                ))
+                .bg(Color::Rgb(
+                    self.palette.add_bg.0,
+                    self.palette.add_bg.1,
+                    self.palette.add_bg.2,
+                )),
+            ColorProfile::Ansi16 => Style::default().fg(Color::Green),
+            ColorProfile::Plain => Style::default(),
+        }
+    }
+
+    fn diff_del_style(&self) -> Style {
+        match self.profile {
+            ColorProfile::TrueColor => Style::default()
+                .fg(Color::Rgb(
+                    self.palette.del_fg.0,
+                    self.palette.del_fg.1,
+                    self.palette.del_fg.2,
+                ))
+                .bg(Color::Rgb(
+                    self.palette.del_bg.0,
+                    self.palette.del_bg.1,
+                    self.palette.del_bg.2,
+                )),
+            ColorProfile::Ansi16 => Style::default().fg(Color::Red),
+            ColorProfile::Plain => Style::default(),
+        }
+    }
+
+    fn pane_block(&self, title: impl Into<String>, active: bool) -> Block<'static> {
+        let title_str = title.into();
+        let (prefix, title_style, border_col) = if active {
+            (
+                "▸ ",
+                Style::default()
+                    .fg(self.accent())
+                    .add_modifier(Modifier::BOLD),
+                self.focus(),
+            )
+        } else {
+            ("  ", Style::default().fg(self.muted()), self.border())
+        };
+        Block::default()
+            .title(Span::styled(format!(" {prefix}{title_str} "), title_style))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_col))
+    }
+
+    fn modal_block(&self, title: impl Into<String>) -> Block<'static> {
+        let title_str = title.into();
+        Block::default()
+            .title(Span::styled(
+                format!(" ▸ {title_str} "),
+                Style::default()
+                    .fg(self.accent())
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.focus()))
+    }
 }
 
 pub struct App {
     pub snapshot: WorkspaceSnapshot,
     pub show_welcome: bool,
     pub tab: Tab,
+    pub theme_mode: ThemeMode,
+    pub color_profile: ColorProfile,
     pub staged_idx: usize,
     pub history_idx: usize,
     pub agent_idx: usize,
     pub doctor_idx: usize,
+    pub diff: Option<CommitDiffState>,
     pub prompt: Prompt,
     pub banner: Option<(BannerKind, String)>,
     pub should_quit: bool,
@@ -166,21 +621,38 @@ impl App {
             snapshot,
             show_welcome,
             tab: Tab::Overview,
+            theme_mode: ThemeMode::from_env(),
+            color_profile: detect_color_profile(io::stdout().is_terminal()),
             staged_idx: 0,
             history_idx: 0,
             agent_idx: 0,
             doctor_idx: 0,
+            diff: None,
             prompt: Prompt::None,
             banner: None,
             should_quit: false,
         }
     }
 
+    fn style(&self) -> TuiStyle {
+        TuiStyle::new(self.color_profile, self.theme_mode)
+    }
+
     pub fn set_banner(&mut self, kind: BannerKind, msg: impl Into<String>) {
         self.banner = Some((kind, msg.into()));
     }
 
-    pub fn update_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+    pub fn update_snapshot(&mut self, mut snapshot: WorkspaceSnapshot) {
+        // Preserve already-fetched server overview across quick local refreshes when on the same project.
+        if !snapshot.server_loaded
+            && self.snapshot.server_loaded
+            && snapshot.project == self.snapshot.project
+            && snapshot.server_url == self.snapshot.server_url
+        {
+            snapshot.server_files = self.snapshot.server_files.clone();
+            snapshot.team_activity = self.snapshot.team_activity.clone();
+            snapshot.server_loaded = true;
+        }
         let has_setup = snapshot.signed_in || snapshot.repo_path.is_some();
         self.snapshot = snapshot;
         if has_setup {
@@ -196,6 +668,27 @@ impl App {
         self.doctor_idx = clamp_idx(self.doctor_idx, self.snapshot.doctor_checks.len());
     }
 
+    fn filtered_workspace_files<'a>(&'a self, query: &str) -> Vec<&'a WorkspaceFile> {
+        let q = query.trim().to_ascii_lowercase();
+        self.snapshot
+            .workspace_files
+            .iter()
+            .filter(|f| q.is_empty() || f.rel_path.to_ascii_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn filtered_palette_commands(query: &str) -> Vec<&'static PaletteCommand> {
+        let q = query.trim().to_ascii_lowercase();
+        PALETTE_COMMANDS
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.label.to_ascii_lowercase().contains(&q)
+                    || c.hint.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
     /// Handle one keyboard event and return any side-effect action to execute.
     pub fn handle_key(&mut self, key: KeyEvent) -> PendingAction {
         if key.kind != KeyEventKind::Press {
@@ -203,6 +696,16 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return PendingAction::None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+            self.prompt = match self.prompt {
+                Prompt::CommandPalette { .. } => Prompt::None,
+                _ => Prompt::CommandPalette {
+                    query: String::new(),
+                    selected: 0,
+                },
+            };
             return PendingAction::None;
         }
 
@@ -215,8 +718,43 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
+            KeyCode::Char('q') => {
                 self.should_quit = true;
+                PendingAction::None
+            }
+            KeyCode::Esc => {
+                if self.tab == Tab::Diff {
+                    self.tab = Tab::History;
+                } else {
+                    self.should_quit = true;
+                }
+                PendingAction::None
+            }
+            KeyCode::Char('?') => {
+                self.prompt = Prompt::Help;
+                PendingAction::None
+            }
+            KeyCode::Char(':') => {
+                self.prompt = Prompt::CommandPalette {
+                    query: String::new(),
+                    selected: 0,
+                };
+                PendingAction::None
+            }
+            KeyCode::Char('t') => {
+                self.theme_mode = self.theme_mode.next();
+                self.set_banner(
+                    BannerKind::Info,
+                    format!(
+                        "Theme switched to {} ({}).",
+                        self.theme_mode.label(),
+                        if detect_theme_is_dark(self.theme_mode) {
+                            "Restrained Slate"
+                        } else {
+                            "Paper & Ink"
+                        }
+                    ),
+                );
                 PendingAction::None
             }
             KeyCode::Char('1') => {
@@ -228,32 +766,32 @@ impl App {
                 PendingAction::None
             }
             KeyCode::Char('3') => {
+                self.tab = Tab::Diff;
+                if self.diff.is_none() && !self.snapshot.commits.is_empty() {
+                    PendingAction::LoadCommitDiff(self.history_idx)
+                } else {
+                    PendingAction::None
+                }
+            }
+            KeyCode::Char('4') => {
                 self.tab = Tab::Projects;
                 PendingAction::None
             }
-            KeyCode::Char('4') => {
+            KeyCode::Char('5') => {
                 self.tab = Tab::Agents;
                 PendingAction::None
             }
-            KeyCode::Char('5') => {
+            KeyCode::Char('6') => {
                 self.tab = Tab::Doctor;
                 PendingAction::RefreshDoctorLive
             }
             KeyCode::Tab | KeyCode::Right => {
                 self.tab = self.tab.next();
-                if self.tab == Tab::Doctor {
-                    PendingAction::RefreshDoctorLive
-                } else {
-                    PendingAction::None
-                }
+                self.on_tab_entered()
             }
             KeyCode::BackTab | KeyCode::Left => {
                 self.tab = self.tab.prev();
-                if self.tab == Tab::Doctor {
-                    PendingAction::RefreshDoctorLive
-                } else {
-                    PendingAction::None
-                }
+                self.on_tab_entered()
             }
             KeyCode::Char('r') => {
                 if self.tab == Tab::Doctor {
@@ -278,7 +816,25 @@ impl App {
                 self.move_selection(-1);
                 PendingAction::None
             }
+            KeyCode::PageDown => {
+                self.move_selection(10);
+                PendingAction::None
+            }
+            KeyCode::PageUp => {
+                self.move_selection(-10);
+                PendingAction::None
+            }
             _ => self.handle_tab_key(key.code),
+        }
+    }
+
+    fn on_tab_entered(&mut self) -> PendingAction {
+        match self.tab {
+            Tab::Doctor => PendingAction::RefreshDoctorLive,
+            Tab::Diff if self.diff.is_none() && !self.snapshot.commits.is_empty() => {
+                PendingAction::LoadCommitDiff(self.history_idx)
+            }
+            _ => PendingAction::None,
         }
     }
 
@@ -286,6 +842,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
+                PendingAction::None
+            }
+            KeyCode::Char('?') => {
+                self.prompt = Prompt::Help;
+                PendingAction::None
+            }
+            KeyCode::Char('t') => {
+                self.theme_mode = self.theme_mode.next();
                 PendingAction::None
             }
             KeyCode::Char('l') => {
@@ -323,15 +887,20 @@ impl App {
             }
             KeyCode::Char('3') => {
                 self.show_welcome = false;
-                self.tab = Tab::Projects;
+                self.tab = Tab::Diff;
                 PendingAction::None
             }
             KeyCode::Char('4') => {
                 self.show_welcome = false;
-                self.tab = Tab::Agents;
+                self.tab = Tab::Projects;
                 PendingAction::None
             }
             KeyCode::Char('5') => {
+                self.show_welcome = false;
+                self.tab = Tab::Agents;
+                PendingAction::None
+            }
+            KeyCode::Char('6') => {
                 self.show_welcome = false;
                 self.tab = Tab::Doctor;
                 PendingAction::RefreshDoctorLive
@@ -347,9 +916,11 @@ impl App {
                 KeyCode::Char('a') => {
                     self.prompt = Prompt::StageFile {
                         input: String::new(),
+                        selected: 0,
                     };
                     PendingAction::None
                 }
+                KeyCode::Char('u') => PendingAction::UnstageAll,
                 KeyCode::Char('c') => {
                     self.prompt = Prompt::CommitMessage {
                         input: String::new(),
@@ -359,12 +930,45 @@ impl App {
                 KeyCode::Char('s') => PendingAction::Sync,
                 _ => PendingAction::None,
             },
-            Tab::History => PendingAction::None,
+            Tab::History => match code {
+                KeyCode::Char('d') | KeyCode::Enter if !self.snapshot.commits.is_empty() => {
+                    PendingAction::LoadCommitDiff(self.history_idx)
+                }
+                _ => PendingAction::None,
+            },
+            Tab::Diff => match code {
+                KeyCode::Char('s') => {
+                    if let Some(ref mut d) = self.diff {
+                        d.mode = d.mode.toggle();
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Char('f') | KeyCode::Char(']') => {
+                    if let Some(ref mut d) = self.diff {
+                        if !d.files.is_empty() {
+                            d.file_idx = (d.file_idx + 1) % d.files.len();
+                            d.scroll = 0;
+                        }
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Char('[') => {
+                    if let Some(ref mut d) = self.diff {
+                        if !d.files.is_empty() {
+                            d.file_idx = (d.file_idx + d.files.len() - 1) % d.files.len();
+                            d.scroll = 0;
+                        }
+                    }
+                    PendingAction::None
+                }
+                _ => PendingAction::None,
+            },
             Tab::Projects => match code {
                 KeyCode::Char('c') => {
                     self.open_clone_prompt();
                     PendingAction::None
                 }
+                KeyCode::Char('f') => PendingAction::FetchServerOverview,
                 KeyCode::Char('s') => PendingAction::Sync,
                 _ => PendingAction::None,
             },
@@ -375,6 +979,7 @@ impl App {
                     .get(self.agent_idx)
                     .map(|a| PendingAction::ConnectAgent(a.client.to_owned()))
                     .unwrap_or(PendingAction::None),
+                KeyCode::Char('A') => PendingAction::ConnectAllAgents,
                 KeyCode::Char('x') => self
                     .snapshot
                     .agents
@@ -387,22 +992,153 @@ impl App {
         }
     }
 
+    fn execute_palette_command(&mut self, id: PaletteCommandId) -> PendingAction {
+        self.show_welcome = false;
+        match id {
+            PaletteCommandId::Stage => {
+                self.tab = Tab::Overview;
+                self.prompt = Prompt::StageFile {
+                    input: String::new(),
+                    selected: 0,
+                };
+                PendingAction::None
+            }
+            PaletteCommandId::UnstageAll => {
+                self.tab = Tab::Overview;
+                PendingAction::UnstageAll
+            }
+            PaletteCommandId::Commit => {
+                self.tab = Tab::Overview;
+                self.prompt = Prompt::CommitMessage {
+                    input: String::new(),
+                };
+                PendingAction::None
+            }
+            PaletteCommandId::Sync => PendingAction::Sync,
+            PaletteCommandId::DiffSelected => {
+                if self.snapshot.commits.is_empty() {
+                    self.set_banner(BannerKind::Info, "No commits to diff yet.");
+                    PendingAction::None
+                } else {
+                    PendingAction::LoadCommitDiff(self.history_idx)
+                }
+            }
+            PaletteCommandId::Login => {
+                self.open_login_prompt();
+                PendingAction::None
+            }
+            PaletteCommandId::Clone => {
+                self.open_clone_prompt();
+                PendingAction::None
+            }
+            PaletteCommandId::FetchServer => {
+                self.tab = Tab::Projects;
+                PendingAction::FetchServerOverview
+            }
+            PaletteCommandId::InitRepo => {
+                self.tab = Tab::Overview;
+                PendingAction::InitRepo
+            }
+            PaletteCommandId::ConnectAllAgents => {
+                self.tab = Tab::Agents;
+                PendingAction::ConnectAllAgents
+            }
+            PaletteCommandId::DoctorLive => {
+                self.tab = Tab::Doctor;
+                PendingAction::RefreshDoctorLive
+            }
+            PaletteCommandId::ToggleTheme => {
+                self.theme_mode = self.theme_mode.next();
+                self.set_banner(
+                    BannerKind::Info,
+                    format!("Theme switched to {}.", self.theme_mode.label()),
+                );
+                PendingAction::None
+            }
+            PaletteCommandId::Help => {
+                self.prompt = Prompt::Help;
+                PendingAction::None
+            }
+            PaletteCommandId::Quit => {
+                self.should_quit = true;
+                PendingAction::None
+            }
+        }
+    }
+
     fn handle_prompt_key(&mut self, key: KeyEvent) -> PendingAction {
+        if matches!(self.prompt, Prompt::Help) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
+                self.prompt = Prompt::None;
+            }
+            return PendingAction::None;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.prompt = Prompt::None;
                 return PendingAction::None;
             }
+            KeyCode::Down => match &mut self.prompt {
+                Prompt::StageFile { input, selected } => {
+                    let q = input.trim().to_ascii_lowercase();
+                    let count = self
+                        .snapshot
+                        .workspace_files
+                        .iter()
+                        .filter(|f| q.is_empty() || f.rel_path.to_ascii_lowercase().contains(&q))
+                        .count();
+                    *selected = shift_idx(*selected, count, 1);
+                }
+                Prompt::CommandPalette { query, selected } => {
+                    let count = Self::filtered_palette_commands(query).len();
+                    *selected = shift_idx(*selected, count, 1);
+                }
+                _ => {}
+            },
+            KeyCode::Up => match &mut self.prompt {
+                Prompt::StageFile { input, selected } => {
+                    let q = input.trim().to_ascii_lowercase();
+                    let count = self
+                        .snapshot
+                        .workspace_files
+                        .iter()
+                        .filter(|f| q.is_empty() || f.rel_path.to_ascii_lowercase().contains(&q))
+                        .count();
+                    *selected = shift_idx(*selected, count, -1);
+                }
+                Prompt::CommandPalette { query, selected } => {
+                    let count = Self::filtered_palette_commands(query).len();
+                    *selected = shift_idx(*selected, count, -1);
+                }
+                _ => {}
+            },
             KeyCode::Enter => {
                 let current = std::mem::replace(&mut self.prompt, Prompt::None);
                 return match current {
-                    Prompt::StageFile { input } => {
+                    Prompt::StageFile { input, selected } => {
                         let trimmed = input.trim().to_owned();
-                        if trimmed.is_empty() {
+                        let chosen = self
+                            .filtered_workspace_files(&trimmed)
+                            .get(selected)
+                            .map(|f| f.rel_path.clone())
+                            .unwrap_or(trimmed);
+                        if chosen.is_empty() {
                             self.set_banner(BannerKind::Info, "Stage cancelled (empty path).");
                             PendingAction::None
                         } else {
-                            PendingAction::StageFile(trimmed)
+                            PendingAction::StageFile(chosen)
+                        }
+                    }
+                    Prompt::CommandPalette { query, selected } => {
+                        let matches = Self::filtered_palette_commands(&query);
+                        if let Some(cmd) = matches.get(selected) {
+                            self.execute_palette_command(cmd.id)
+                        } else {
+                            PendingAction::None
                         }
                     }
                     Prompt::CommitMessage { input } => {
@@ -429,7 +1165,6 @@ impl App {
                         field,
                     } => {
                         if field < 2 && project.trim().is_empty() {
-                            // Advance to next field if project UUID hasn't been filled yet.
                             self.prompt = Prompt::CloneProject {
                                 url,
                                 project,
@@ -452,7 +1187,7 @@ impl App {
                             }
                         }
                     }
-                    Prompt::None => PendingAction::None,
+                    Prompt::None | Prompt::Help => PendingAction::None,
                 };
             }
             KeyCode::Tab => {
@@ -466,9 +1201,15 @@ impl App {
                 }
             }
             KeyCode::Backspace => match &mut self.prompt {
-                Prompt::StageFile { input }
-                | Prompt::CommitMessage { input }
-                | Prompt::LoginUrl { input } => {
+                Prompt::StageFile { input, selected } => {
+                    input.pop();
+                    *selected = 0;
+                }
+                Prompt::CommandPalette { query, selected } => {
+                    query.pop();
+                    *selected = 0;
+                }
+                Prompt::CommitMessage { input } | Prompt::LoginUrl { input } => {
                     input.pop();
                 }
                 Prompt::CloneProject {
@@ -487,12 +1228,18 @@ impl App {
                         dir.pop();
                     }
                 },
-                Prompt::None => {}
+                Prompt::None | Prompt::Help => {}
             },
             KeyCode::Char(ch) => match &mut self.prompt {
-                Prompt::StageFile { input }
-                | Prompt::CommitMessage { input }
-                | Prompt::LoginUrl { input } => input.push(ch),
+                Prompt::StageFile { input, selected } => {
+                    input.push(ch);
+                    *selected = 0;
+                }
+                Prompt::CommandPalette { query, selected } => {
+                    query.push(ch);
+                    *selected = 0;
+                }
+                Prompt::CommitMessage { input } | Prompt::LoginUrl { input } => input.push(ch),
                 Prompt::CloneProject {
                     url,
                     project,
@@ -503,7 +1250,7 @@ impl App {
                     1 => project.push(ch),
                     _ => dir.push(ch),
                 },
-                Prompt::None => {}
+                Prompt::None | Prompt::Help => {}
             },
             _ => {}
         }
@@ -541,6 +1288,12 @@ impl App {
             Tab::History => {
                 self.history_idx = shift_idx(self.history_idx, self.snapshot.commits.len(), delta);
             }
+            Tab::Diff => {
+                if let Some(ref mut d) = self.diff {
+                    let next = (d.scroll as isize + delta).max(0) as u16;
+                    d.scroll = next;
+                }
+            }
             Tab::Agents => {
                 self.agent_idx = shift_idx(self.agent_idx, self.snapshot.agents.len(), delta);
             }
@@ -567,6 +1320,79 @@ fn shift_idx(cur: usize, len: usize, delta: isize) -> usize {
     }
     let next = (cur as isize + delta).clamp(0, (len - 1) as isize);
     next as usize
+}
+
+/// Scan `cwd` (up to depth 2, ignoring hidden/build dirs) for supported document files.
+fn scan_workspace_files(cwd: &Path, staged_paths: &BTreeSet<String>) -> Vec<WorkspaceFile> {
+    const MAX_FILES: usize = 80;
+    let mut out = Vec::new();
+    scan_dir_rec(cwd, cwd, 0, staged_paths, &mut out, MAX_FILES);
+    out.sort_by(|a, b| b.staged.cmp(&a.staged).then(a.rel_path.cmp(&b.rel_path)));
+    out
+}
+
+fn scan_dir_rec(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    staged: &BTreeSet<String>,
+    out: &mut Vec<WorkspaceFile>,
+    limit: usize,
+) {
+    if depth > 2 || out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || matches!(
+                name_str.as_ref(),
+                "node_modules" | "target" | "dist" | "build" | "__pycache__"
+            )
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            scan_dir_rec(root, &path, depth + 1, staged, out, limit);
+        } else if meta.is_file() {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if crate::stage::is_supported_doc_ext(&ext) {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let is_staged = staged.contains(&rel_str);
+                    out.push(WorkspaceFile {
+                        rel_path: rel_str,
+                        size_bytes: meta.len(),
+                        staged: is_staged,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Drop guard that unconditionally restores raw mode, alternate screen, and cursor visibility.
@@ -706,6 +1532,30 @@ pub async fn run(
                         Err(err) => app.set_banner(BannerKind::Err, format!("Stage failed: {err}")),
                     }
                 }
+                PendingAction::UnstageAll => {
+                    match crate::stage::unstage_all_quiet(repo_opt.clone(), project_opt).await {
+                        Ok(removed) => {
+                            let snap = load_snapshot(
+                                repo_opt.clone(),
+                                project_opt,
+                                allow_loopback_http,
+                                true,
+                            )
+                            .await?;
+                            app.update_snapshot(snap);
+                            app.set_banner(
+                                BannerKind::Info,
+                                format!(
+                                    "Cleared {removed} staged file{}.",
+                                    if removed == 1 { "" } else { "s" }
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            app.set_banner(BannerKind::Err, format!("Unstage failed: {err}"))
+                        }
+                    }
+                }
                 PendingAction::Commit(message) => {
                     match crate::stage::commit_staged_quiet(
                         repo_opt.clone(),
@@ -723,6 +1573,7 @@ pub async fn run(
                             )
                             .await?;
                             app.update_snapshot(snap);
+                            app.diff = None;
                             app.set_banner(
                                 BannerKind::Ok,
                                 format!(
@@ -759,6 +1610,45 @@ pub async fn run(
                         Err(err) => app.set_banner(BannerKind::Err, format!("Sync failed: {err}")),
                     }
                 }
+                PendingAction::LoadCommitDiff(idx) => {
+                    match compute_commit_diff(&app.snapshot, idx).await {
+                        Ok(state) => {
+                            let n = state.files.len();
+                            app.diff = Some(state);
+                            app.tab = Tab::Diff;
+                            app.set_banner(
+                                BannerKind::Info,
+                                format!(
+                                    "Loaded block diff ({n} file{}). Press s for split/unified.",
+                                    if n == 1 { "" } else { "s" }
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            app.set_banner(BannerKind::Err, format!("Diff unavailable: {err}"))
+                        }
+                    }
+                }
+                PendingAction::FetchServerOverview => {
+                    match fetch_server_overview(&app.snapshot, allow_loopback_http).await {
+                        Ok((files, activity)) => {
+                            let f_count = files.len();
+                            let a_count = activity.len();
+                            app.snapshot.server_files = files;
+                            app.snapshot.team_activity = activity;
+                            app.snapshot.server_loaded = true;
+                            app.set_banner(
+                                BannerKind::Ok,
+                                format!(
+                                    "Loaded {f_count} server file(s) and {a_count} recent team event(s)."
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            app.set_banner(BannerKind::Err, format!("Server read failed: {err}"))
+                        }
+                    }
+                }
                 PendingAction::ConnectAgent(slug) => {
                     match crate::agent::connect_by_slug(&slug, &app.snapshot.cwd, None, None, false)
                     {
@@ -779,6 +1669,52 @@ pub async fn run(
                         Err(err) => {
                             app.set_banner(BannerKind::Err, format!("Connect failed: {err}"))
                         }
+                    }
+                }
+                PendingAction::ConnectAllAgents => {
+                    let targets: Vec<&'static str> = app
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter(|a| a.installed && !a.connected)
+                        .map(|a| a.client)
+                        .collect();
+                    let mut connected = 0usize;
+                    let mut last_err = None;
+                    for slug in targets {
+                        match crate::agent::connect_by_slug(
+                            slug,
+                            &app.snapshot.cwd,
+                            None,
+                            None,
+                            false,
+                        ) {
+                            Ok(_) => connected += 1,
+                            Err(err) => last_err = Some(format!("{slug}: {err}")),
+                        }
+                    }
+                    let snap =
+                        load_snapshot(repo_opt.clone(), project_opt, allow_loopback_http, true)
+                            .await?;
+                    app.update_snapshot(snap);
+                    if let Some(err) = last_err {
+                        app.set_banner(
+                            BannerKind::Err,
+                            format!("Connected {connected}; error: {err}"),
+                        );
+                    } else if connected == 0 {
+                        app.set_banner(
+                            BannerKind::Info,
+                            "All detected local AI agents are already connected.",
+                        );
+                    } else {
+                        app.set_banner(
+                            BannerKind::Ok,
+                            format!(
+                                "Connected {connected} detected AI agent{} (read-only).",
+                                if connected == 1 { "" } else { "s" }
+                            ),
+                        );
                     }
                 }
                 PendingAction::DisconnectAgent(slug) => {
@@ -810,7 +1746,6 @@ pub async fn run(
                     }
                 }
                 PendingAction::LoginBrowser(url) => {
-                    // Suspend raw mode / alternate screen so pairing code & browser login output are clear.
                     guard.leave();
                     let login_res = crate::login::run(
                         crate::login::Options {
@@ -887,6 +1822,151 @@ pub async fn run(
 
     guard.leave();
     run_result
+}
+
+async fn compute_commit_diff(
+    snap: &WorkspaceSnapshot,
+    idx: usize,
+) -> anyhow::Result<CommitDiffState> {
+    let commit = snap
+        .commits
+        .get(idx)
+        .ok_or_else(|| anyhow::anyhow!("no commit selected"))?;
+    let repo_path = snap
+        .repo_path
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("no local repository open"))?;
+    let project = snap
+        .project
+        .ok_or_else(|| anyhow::anyhow!("no project UUID configured"))?;
+    let to_addr = Address::try_from(commit.address.clone())?;
+    let to_short = commit.address[..commit.address.len().min(10)].to_owned();
+    let parent_str = commit.parents.first().cloned();
+
+    let repo = LocalRepository::open_read_only(repo_path, project).await?;
+    let mut views = Vec::new();
+    for path in &commit.files {
+        if let Some(ref p_str) = parent_str {
+            let from_addr = Address::try_from(p_str.clone())?;
+            let from_short = p_str[..p_str.len().min(10)].to_owned();
+            match repo.historical_diff(&from_addr, path, &to_addr, path).await {
+                Ok(report) => {
+                    let summary = if report.is_identical {
+                        "unchanged".to_owned()
+                    } else {
+                        format!(
+                            "{} block{} changed",
+                            report.node_changes.len(),
+                            if report.node_changes.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        )
+                    };
+                    let unified_lines = if report.is_identical {
+                        vec![format!(
+                            "  No block changes between {from_short} and {to_short}."
+                        )]
+                    } else {
+                        report.unified_diff.lines().map(str::to_owned).collect()
+                    };
+                    views.push(FileDiffView {
+                        path: path.clone(),
+                        from_short,
+                        to_short: to_short.clone(),
+                        is_identical: report.is_identical,
+                        summary,
+                        unified_lines,
+                    });
+                }
+                Err(_) => {
+                    views.push(FileDiffView {
+                        path: path.clone(),
+                        from_short,
+                        to_short: to_short.clone(),
+                        is_identical: false,
+                        summary: "added in this commit".to_owned(),
+                        unified_lines: vec![format!("+ Added file: {path}")],
+                    });
+                }
+            }
+        } else {
+            views.push(FileDiffView {
+                path: path.clone(),
+                from_short: "root".to_owned(),
+                to_short: to_short.clone(),
+                is_identical: false,
+                summary: "initial commit".to_owned(),
+                unified_lines: vec![format!("+ Initial commit contains: {path}")],
+            });
+        }
+    }
+    repo.close().await;
+
+    if views.is_empty() {
+        views.push(FileDiffView {
+            path: "(no files)".to_owned(),
+            from_short: parent_str
+                .as_deref()
+                .map(|p| p[..p.len().min(10)].to_owned())
+                .unwrap_or_else(|| "root".to_owned()),
+            to_short: to_short.clone(),
+            is_identical: true,
+            summary: "empty commit".to_owned(),
+            unified_lines: vec!["  This commit contains no tracked files.".to_owned()],
+        });
+    }
+
+    Ok(CommitDiffState {
+        commit_short: to_short,
+        commit_message: commit.message.lines().next().unwrap_or("").to_owned(),
+        files: views,
+        file_idx: 0,
+        scroll: 0,
+        mode: DiffMode::Split,
+    })
+}
+
+async fn fetch_server_overview(
+    snap: &WorkspaceSnapshot,
+    allow_loopback_http: bool,
+) -> anyhow::Result<(Vec<ServerFileSummary>, Vec<TeamActivityItem>)> {
+    let project = snap
+        .project
+        .ok_or_else(|| anyhow::anyhow!("no project UUID configured — clone or set project"))?;
+    #[derive(Deserialize)]
+    struct FilesPage {
+        #[serde(default)]
+        items: Vec<ServerFileSummary>,
+    }
+    #[derive(Deserialize)]
+    struct ActivityPage {
+        #[serde(default)]
+        items: Vec<TeamActivityItem>,
+    }
+
+    let files_bytes = crate::api::fetch_project_read(
+        &snap.cwd,
+        project,
+        &format!("projects/{project}/files"),
+        allow_loopback_http,
+    )
+    .await?;
+    let files_page: FilesPage =
+        serde_json::from_slice(&files_bytes).context("parsing server files response")?;
+
+    let activity_bytes = crate::api::fetch_project_read(
+        &snap.cwd,
+        project,
+        &format!("projects/{project}/activity?limit=15"),
+        allow_loopback_http,
+    )
+    .await?;
+    let activity_page: ActivityPage =
+        serde_json::from_slice(&activity_bytes).context("parsing server activity response")?;
+
+    Ok((files_page.items, activity_page.items))
 }
 
 async fn init_repo_quiet(
@@ -1029,6 +2109,9 @@ async fn load_snapshot(
         }
     }
 
+    let staged_set: BTreeSet<String> = staged.iter().map(|(p, _)| p.clone()).collect();
+    let workspace_files = scan_workspace_files(&cwd, &staged_set);
+
     let (doctor_checks, agents) = crate::doctor::collect_report(
         &cwd,
         repo_opt,
@@ -1054,240 +2137,272 @@ async fn load_snapshot(
         head_commit,
         branches,
         staged,
+        workspace_files,
         commits,
         agents,
         doctor_checks,
+        server_files: Vec::new(),
+        team_activity: Vec::new(),
+        server_loaded: false,
     })
 }
 
 /// Render the full TUI frame (pure function of `&App`, tested headlessly with `TestBackend`).
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
+    let st = app.style();
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),                                        // Header bar
-            Constraint::Length(if app.show_welcome { 0 } else { 3 }),     // Tabs
+            Constraint::Length(1),                                        // Brand top bar
+            Constraint::Length(if app.show_welcome { 0 } else { 1 }),     // Clean tabs
+            Constraint::Length(1),                                        // Hairline rule
             Constraint::Min(8),                                           // Main content
-            Constraint::Length(if app.banner.is_some() { 3 } else { 2 }), // Banner + footer
+            Constraint::Length(if app.banner.is_some() { 3 } else { 2 }), // Rule + banner + hints
         ])
         .split(area);
 
-    render_header(frame, chunks[0], app);
+    render_header(frame, chunks[0], app, &st);
+    if !app.show_welcome {
+        render_tabs(frame, chunks[1], app, &st);
+    }
+    render_rule(frame, chunks[2], &st);
 
     if app.show_welcome {
-        render_welcome(frame, chunks[2], app);
+        render_welcome(frame, chunks[3], app, &st);
     } else {
-        render_tabs(frame, chunks[1], app);
         match app.tab {
-            Tab::Overview => render_overview(frame, chunks[2], app),
-            Tab::History => render_history(frame, chunks[2], app),
-            Tab::Projects => render_projects(frame, chunks[2], app),
-            Tab::Agents => render_agents(frame, chunks[2], app),
-            Tab::Doctor => render_doctor(frame, chunks[2], app),
+            Tab::Overview => render_overview(frame, chunks[3], app, &st),
+            Tab::History => render_history(frame, chunks[3], app, &st),
+            Tab::Diff => render_diff(frame, chunks[3], app, &st),
+            Tab::Projects => render_projects(frame, chunks[3], app, &st),
+            Tab::Agents => render_agents(frame, chunks[3], app, &st),
+            Tab::Doctor => render_doctor(frame, chunks[3], app, &st),
         }
     }
 
-    render_footer(frame, chunks[3], app);
+    render_footer(frame, chunks[4], app, &st);
 
     if app.prompt != Prompt::None {
-        render_prompt_modal(frame, area, &app.prompt);
+        render_prompt_modal(frame, area, app, &st);
     }
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let snap = &app.snapshot;
-    let server = snap
-        .server_url
-        .as_deref()
-        .unwrap_or("local (not signed in)");
-    let auth_span = if snap.signed_in {
-        Span::styled(
-            " [signed in] ",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )
+fn render_rule(frame: &mut Frame<'_>, area: Rect, st: &TuiStyle) {
+    let ch = if st.profile == ColorProfile::Plain {
+        "-"
     } else {
-        Span::styled(
-            " [not signed in] ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
+        "─"
     };
-    let proj_short = snap
-        .project
-        .map(|u| {
-            let s = u.to_string();
-            s[..8].to_owned()
-        })
-        .unwrap_or_else(|| "none".into());
-    let staged_n = snap.staged.len();
-
-    let line = Line::from(vec![
-        Span::styled(
-            " Dynodoc ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("v{} ", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(Color::DarkGray),
-        ),
-        Span::raw(" | "),
-        Span::raw(server),
-        auth_span,
-        Span::raw("| "),
-        Span::styled("project ", Style::default().fg(Color::DarkGray)),
-        Span::raw(proj_short),
-        Span::raw("  "),
-        Span::styled("branch ", Style::default().fg(Color::DarkGray)),
-        Span::styled(&snap.branch, Style::default().fg(Color::Cyan)),
-        Span::raw("  "),
-        Span::styled(
-            format!("{staged_n} staged"),
-            if staged_n > 0 {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            },
-        ),
-    ]);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
-    frame.render_widget(Paragraph::new(line).block(block), area);
+    let line = Line::from(Span::styled(
+        ch.repeat(area.width as usize),
+        Style::default().fg(st.border()),
+    ));
+    frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_tabs(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
+    let snap = &app.snapshot;
+    let host = snap
+        .server_url
+        .as_deref()
+        .map(|u| {
+            u.trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+        })
+        .unwrap_or("local");
+
+    let left_spans = vec![
+        st.brand_span(" Dynodoc "),
+        Span::styled(
+            format!(" terminal · v{} ", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(st.muted()),
+        ),
+        Span::styled(
+            format!("· {} ", snap.branch),
+            Style::default().fg(st.accent()),
+        ),
+    ];
+
+    let auth_pill = if snap.signed_in {
+        st.pill(PillKind::Ok, &format!("● signed in · {host}"))
+    } else {
+        st.pill(PillKind::Neutral, "○ not signed in")
+    };
+    let staged_n = snap.staged.len();
+    let staged_pill = if staged_n > 0 {
+        Some(st.pill(PillKind::Info, &format!("{staged_n} staged")))
+    } else {
+        None
+    };
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(28), Constraint::Min(24)])
+        .split(area);
+
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
+
+    let mut right = Vec::new();
+    if let Some(sp) = staged_pill {
+        right.push(sp);
+        right.push(Span::raw(" "));
+    }
+    right.push(auth_pill);
+    frame.render_widget(
+        Paragraph::new(Line::from(right)).alignment(ratatui::layout::Alignment::Right),
+        cols[1],
+    );
+}
+
+fn render_tabs(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     let titles: Vec<Line<'_>> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
     let tabs = Tabs::new(titles)
         .select(app.tab as usize)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
+        .style(Style::default().fg(st.muted()))
         .highlight_style(
             Style::default()
-                .fg(Color::Cyan)
+                .fg(st.accent())
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
         )
-        .divider(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+        .divider(Span::styled("   ", Style::default().fg(st.border())));
     frame.render_widget(tabs, area);
 }
 
-fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
+    let key_span = |k: &'static str| {
+        Span::styled(
+            format!("  [{k}] "),
+            Style::default()
+                .fg(st.accent())
+                .add_modifier(Modifier::BOLD),
+        )
+    };
     let lines = vec![
         Line::from(""),
-        Line::from(Span::styled(
-            "  Welcome to Dynodoc",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            "  Signed document version control & read-only AI agent MCP workspace.",
-            Style::default().fg(Color::DarkGray),
-        )),
+        Line::from(vec![
+            Span::raw("  "),
+            st.brand_span(" Dynodoc "),
+            Span::styled(
+                "  Signed document version control & read-only AI agent MCP workspace",
+                Style::default().fg(st.muted()),
+            ),
+        ]),
         Line::from(""),
         Line::from(vec![
+            key_span("l"),
             Span::styled(
-                "  [l] ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                "Sign in with browser",
+                Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Sign in with browser"),
             Span::styled(
-                "   (enrol device key & pin remote server)",
-                Style::default().fg(Color::DarkGray),
+                "   Enrol OS-keystore device key & pin remote server",
+                Style::default().fg(st.muted()),
             ),
         ]),
         Line::from(vec![
+            key_span("c"),
             Span::styled(
-                "  [c] ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                "Clone project",
+                Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Clone project"),
             Span::styled(
-                "          (connect a remote project UUID into a folder)",
-                Style::default().fg(Color::DarkGray),
+                "          Connect a remote project UUID into a local folder",
+                Style::default().fg(st.muted()),
             ),
         ]),
         Line::from(vec![
+            key_span("i"),
             Span::styled(
-                "  [i] ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                "Initialize local repo",
+                Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Initialize local repo"),
             Span::styled(
                 format!(
-                    "  (create .dynodoc/repo.sqlite in {})",
+                    "  Create .dynodoc/repo.sqlite in {}",
                     app.snapshot.cwd.display()
                 ),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(st.muted()),
             ),
         ]),
         Line::from(vec![
+            key_span("a"),
             Span::styled(
-                "  [a] ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                "Connect AI agent",
+                Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Connect AI agent"),
             Span::styled(
-                "       (Claude Code, Cursor, Codex, VS Code, Windsurf, Antigravity)",
-                Style::default().fg(Color::DarkGray),
+                "       Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Antigravity",
+                Style::default().fg(st.muted()),
             ),
         ]),
         Line::from(vec![
+            key_span("d"),
+            Span::styled("Run doctor", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(
-                "  [d] ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Run doctor"),
-            Span::styled(
-                "             (check keystore, keys, remote & detected AI agents)",
-                Style::default().fg(Color::DarkGray),
+                "             Check keystore, keys, server & detected AI agents",
+                Style::default().fg(st.muted()),
             ),
         ]),
         Line::from(""),
-        Line::from(Span::styled(
-            "  Press Enter or 1-5 to open workspace tabs directly.",
-            Style::default().fg(Color::DarkGray),
-        )),
+        Line::from(vec![
+            Span::styled("  Press ", Style::default().fg(st.muted())),
+            Span::styled(
+                "Enter",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" or ", Style::default().fg(st.muted())),
+            Span::styled(
+                "1-6",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" for workspace tabs · ", Style::default().fg(st.muted())),
+            Span::styled(
+                "Ctrl+K",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" command palette · ", Style::default().fg(st.muted())),
+            Span::styled(
+                "t",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" switch theme", Style::default().fg(st.muted())),
+        ]),
     ];
     let panel = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Zero-Setup Start ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
+        .block(st.pane_block("Zero-Setup Start", true))
         .wrap(Wrap { trim: false });
     frame.render_widget(panel, area);
 }
 
-fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
-        .split(area);
+fn split_two(area: Rect, left_pct: u16, right_pct: u16) -> std::rc::Rc<[Rect]> {
+    let dir = if area.width < 84 {
+        Direction::Vertical
+    } else {
+        Direction::Horizontal
+    };
+    Layout::default()
+        .direction(dir)
+        .constraints([
+            Constraint::Percentage(left_pct),
+            Constraint::Percentage(right_pct),
+        ])
+        .split(area)
+}
 
+fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
+    let cols = split_two(area, 46, 54);
     let snap = &app.snapshot;
+
     let repo_str = snap
         .repo_path
         .as_deref()
@@ -1296,70 +2411,127 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let proj_str = snap
         .project
         .map(|u| u.to_string())
-        .unwrap_or_else(|| "-".into());
+        .unwrap_or_else(|| "—".into());
     let head_str = snap
         .head_commit
         .as_deref()
         .map(|c| c[..c.len().min(12)].to_owned())
         .unwrap_or_else(|| "no commits".into());
-    let remote_str = snap
-        .server_url
-        .clone()
-        .unwrap_or_else(|| "not connected (press [l])".into());
-    let key_str = match (&snap.key_path, &snap.key_protection) {
-        (Some(p), Some(prot)) => {
+    let remote_span = match snap.server_url.as_deref() {
+        Some(url) => st.pill(PillKind::Info, url),
+        None => st.pill(PillKind::Neutral, "local only · press [l]"),
+    };
+    let key_span = match (&snap.key_path, &snap.key_protection) {
+        (Some(_), Some(prot)) => {
             let fp = snap
                 .key_fingerprint
                 .as_deref()
-                .map(|f| format!(" [{f}]"))
+                .map(|f| format!(" · {f}"))
                 .unwrap_or_default();
-            format!("{} ({prot}){fp}", p.display())
+            st.pill(PillKind::Ok, &format!("{prot}{fp}"))
         }
-        _ => "none (press [l])".into(),
+        _ => st.pill(PillKind::Warn, "none · press [l]"),
     };
-    let agent_key_str = match (&snap.agent_key_path, &snap.agent_key_protection) {
-        (Some(p), Some(prot)) => format!("{} ({prot})", p.display()),
-        _ => "not enrolled (`dynodoc login --agent`)".into(),
+    let agent_key_span = match (&snap.agent_key_path, &snap.agent_key_protection) {
+        (Some(_), Some(prot)) => st.pill(PillKind::Agent, prot),
+        _ => Span::styled(
+            "not enrolled (`dynodoc login --agent`)",
+            Style::default().fg(st.muted()),
+        ),
     };
 
     let info_lines = vec![
-        kv_line("Repository", repo_str),
-        kv_line("Project", proj_str),
-        kv_line("Branch", format!("{} @ {head_str}", snap.branch)),
-        kv_line("Branches", snap.branches.len().to_string()),
-        kv_line("Remote", remote_str),
-        kv_line("Signing key", key_str),
-        kv_line("Agent key", agent_key_str),
+        kv_line("Repository", repo_str, st),
+        kv_line("Project", proj_str, st),
+        Line::from(vec![
+            Span::styled(
+                format!("{:<13} ", "Branch"),
+                Style::default().fg(st.muted()),
+            ),
+            Span::styled(
+                snap.branch.clone(),
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" @ {head_str}"), Style::default().fg(st.muted())),
+        ]),
+        kv_line(
+            "Branches",
+            format!(
+                "{} local · {} tracked docs in folder",
+                snap.branches.len(),
+                snap.workspace_files.len()
+            ),
+            st,
+        ),
+        Line::from(vec![
+            Span::styled(
+                format!("{:<13} ", "Remote"),
+                Style::default().fg(st.muted()),
+            ),
+            remote_span,
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{:<13} ", "Signing key"),
+                Style::default().fg(st.muted()),
+            ),
+            key_span,
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{:<13} ", "Agent key"),
+                Style::default().fg(st.muted()),
+            ),
+            agent_key_span,
+        ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled("Quick actions: ", Style::default().fg(Color::DarkGray)),
-            Span::styled("[a]", Style::default().fg(Color::Cyan)),
+            Span::styled("Actions: ", Style::default().fg(st.muted())),
+            Span::styled(
+                "[a]",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" stage  "),
-            Span::styled("[c]", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                "[u]",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" unstage  "),
+            Span::styled(
+                "[c]",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" commit  "),
-            Span::styled("[s]", Style::default().fg(Color::Cyan)),
-            Span::raw(" sync  "),
-            Span::styled("[l]", Style::default().fg(Color::Cyan)),
-            Span::raw(" login"),
+            Span::styled(
+                "[s]",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" sync"),
         ]),
     ];
+
     let left = Paragraph::new(info_lines)
-        .block(
-            Block::default()
-                .title(" Workspace ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
+        .block(st.pane_block("Workspace", snap.staged.is_empty()))
         .wrap(Wrap { trim: false });
     frame.render_widget(left, cols[0]);
 
-    // Right: Staged files table
+    // Right: Staged files table with document-family chips
     if snap.staged.is_empty() {
-        let empty = Paragraph::new(vec![
+        let mut empty_lines = vec![
             Line::from(""),
             Line::from(Span::styled(
-                "  No files staged.",
-                Style::default().fg(Color::DarkGray),
+                "  No files staged yet.",
+                Style::default().fg(st.muted()),
             )),
             Line::from(""),
             Line::from(vec![
@@ -1367,19 +2539,30 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Span::styled(
                     "[a]",
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(st.accent())
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(" to stage a document (.docx, .md, .odt, .xlsx, .pptx, .rtf, .html, .csv, .tsv)."),
+                Span::raw(" to open the interactive file picker."),
             ]),
-        ])
-        .block(
-            Block::default()
-                .title(" Staged Files (0) ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
-        .wrap(Wrap { trim: false });
+        ];
+        if !snap.workspace_files.is_empty() {
+            empty_lines.push(Line::from(""));
+            empty_lines.push(Line::from(Span::styled(
+                format!("  Detected in folder ({}):", snap.workspace_files.len()),
+                Style::default().fg(st.muted()),
+            )));
+            for f in snap.workspace_files.iter().take(6) {
+                empty_lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    st.doc_chip(&f.rel_path),
+                    Span::raw(format!(" {} ", f.rel_path)),
+                    Span::styled(format_bytes(f.size_bytes), Style::default().fg(st.muted())),
+                ]));
+            }
+        }
+        let empty = Paragraph::new(empty_lines)
+            .block(st.pane_block("Staged Files (0)", false))
+            .wrap(Wrap { trim: false });
         frame.render_widget(empty, cols[1]);
     } else {
         let rows: Vec<Row<'_>> = snap
@@ -1388,67 +2571,76 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .map(|(path, entry)| {
                 let s = entry.state.as_str();
                 Row::new(vec![
-                    Cell::from(path.clone()),
+                    Cell::from(Line::from(vec![
+                        st.doc_chip(path),
+                        Span::raw(format!(" {path}")),
+                    ])),
                     Cell::from(entry.kind.clone()),
                     Cell::from(entry.blocks.to_string()),
-                    Cell::from(s[..s.len().min(12)].to_owned()),
+                    Cell::from(Span::styled(
+                        s[..s.len().min(10)].to_owned(),
+                        Style::default().fg(st.muted()),
+                    )),
                 ])
             })
             .collect();
         let table = Table::new(
             rows,
             [
-                Constraint::Percentage(46),
-                Constraint::Percentage(20),
+                Constraint::Percentage(50),
+                Constraint::Percentage(18),
                 Constraint::Percentage(12),
-                Constraint::Percentage(22),
+                Constraint::Percentage(20),
             ],
         )
         .header(
-            Row::new(["Path", "Kind", "Blocks", "State"]).style(
+            Row::new(["Document", "Kind", "Blocks", "State"]).style(
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(st.accent())
                     .add_modifier(Modifier::BOLD),
             ),
         )
-        .block(
-            Block::default()
-                .title(format!(" Staged Files ({}) ", snap.staged.len()))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
-        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .block(st.pane_block(format!("Staged Files ({})", snap.staged.len()), true))
+        .row_highlight_style(st.selection_style());
         let mut state = TableState::default().with_selected(Some(app.staged_idx));
         frame.render_stateful_widget(table, cols[1], &mut state);
     }
 }
 
-fn render_history(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_history(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     let snap = &app.snapshot;
     if snap.commits.is_empty() {
         let empty = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
                 "  No commits on this branch yet.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(st.muted()),
             )),
             Line::from(""),
-            Line::from("  Stage files on Overview ([a]) and commit ([c]) to build signed history."),
+            Line::from(vec![
+                Span::raw("  Stage files on Overview ("),
+                Span::styled(
+                    "[a]",
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(") and commit ("),
+                Span::styled(
+                    "[c]",
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(") to build signed history."),
+            ]),
         ])
-        .block(
-            Block::default()
-                .title(format!(" History ({}) ", snap.branch))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+        .block(st.pane_block(format!("History ({})", snap.branch), true));
         frame.render_widget(empty, area);
         return;
     }
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-        .split(area);
+    let cols = split_two(area, 48, 52);
 
     let items: Vec<ListItem<'_>> = snap
         .commits
@@ -1457,33 +2649,35 @@ fn render_history(frame: &mut Frame<'_>, area: Rect, app: &App) {
             let short = &c.address[..c.address.len().min(10)];
             let first = c.message.lines().next().unwrap_or("");
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{short} "), Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    format!("{short} "),
+                    Style::default().fg(st.warn()).add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(first.to_owned()),
             ]))
         })
         .collect();
     let list = List::new(items)
-        .block(
-            Block::default()
-                .title(format!(" Commits ({}) ", snap.commits.len()))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-        )
-        .highlight_symbol("> ");
+        .block(st.pane_block(
+            format!("Commits ({}) · ✓ hash-chained", snap.commits.len()),
+            true,
+        ))
+        .highlight_style(st.selection_style())
+        .highlight_symbol("› ");
     let mut list_state = ListState::default().with_selected(Some(app.history_idx));
     frame.render_stateful_widget(list, cols[0], &mut list_state);
 
-    // Right: Commit detail preview
     let detail_lines = if let Some(c) = snap.commits.get(app.history_idx) {
         let mut lines = vec![
-            kv_line("Commit", c.address.clone()),
-            kv_line("Date", c.date.clone()),
-            kv_line("Author", c.author_key.clone()),
+            Line::from(vec![
+                Span::styled(
+                    format!("{:<13} ", "Commit"),
+                    Style::default().fg(st.muted()),
+                ),
+                Span::styled(c.address.clone(), Style::default().fg(st.warn())),
+            ]),
+            kv_line("Date", c.date.clone(), st),
+            kv_line("Author key", c.author_key.clone(), st),
             kv_line(
                 "Parents",
                 if c.parents.is_empty() {
@@ -1495,11 +2689,21 @@ fn render_history(frame: &mut Frame<'_>, area: Rect, app: &App) {
                         .collect::<Vec<_>>()
                         .join(", ")
                 },
+                st,
             ),
+            Line::from(vec![
+                Span::styled(
+                    format!("{:<13} ", "Signature"),
+                    Style::default().fg(st.muted()),
+                ),
+                st.pill(PillKind::Ok, "✓ signed commit"),
+            ]),
             Line::from(""),
             Line::from(Span::styled(
-                "Message:",
-                Style::default().add_modifier(Modifier::BOLD),
+                "Message",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
             )),
         ];
         for msg_line in c.message.lines() {
@@ -1507,65 +2711,310 @@ fn render_history(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!("Files ({}):", c.files.len()),
-            Style::default().add_modifier(Modifier::BOLD),
+            format!("Files ({})", c.files.len()),
+            Style::default()
+                .fg(st.accent())
+                .add_modifier(Modifier::BOLD),
         )));
         for f in &c.files {
-            lines.push(Line::from(format!("  - {f}")));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                st.doc_chip(f),
+                Span::raw(format!(" {f}")),
+            ]));
         }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Press ", Style::default().fg(st.muted())),
+            Span::styled(
+                "[d]",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" or ", Style::default().fg(st.muted())),
+            Span::styled(
+                "Enter",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " to inspect block-level diff.",
+                Style::default().fg(st.muted()),
+            ),
+        ]));
         lines
     } else {
         vec![Line::from("Select a commit to preview.")]
     };
 
     let preview = Paragraph::new(detail_lines)
-        .block(
-            Block::default()
-                .title(" Commit Preview ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
+        .block(st.pane_block("Commit Preview", false))
         .wrap(Wrap { trim: false });
     frame.render_widget(preview, cols[1]);
 }
 
-fn render_projects(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+fn render_diff(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
+    let Some(ref diff) = app.diff else {
+        let empty = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  No commit diff loaded yet.",
+                Style::default().fg(st.muted()),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::raw("  Open "),
+                Span::styled(
+                    "[2 History]",
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" and press "),
+                Span::styled(
+                    "[d]",
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" or "),
+                Span::styled(
+                    "Enter",
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" on any commit to inspect block-level changes."),
+            ]),
+        ])
+        .block(st.pane_block("Block Diff", true));
+        frame.render_widget(empty, area);
+        return;
+    };
+
+    let Some(file) = diff.files.get(diff.file_idx) else {
+        return;
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(5)])
         .split(area);
 
-    let snap = &app.snapshot;
-    let left_lines = vec![
-        kv_line(
-            "Server",
-            snap.server_url
-                .clone()
-                .unwrap_or_else(|| "not configured (press [l])".into()),
+    let effective_mode = if area.width < 76 {
+        DiffMode::Unified
+    } else {
+        diff.mode
+    };
+    let file_counter = if diff.files.len() > 1 {
+        format!(" ({}/{})", diff.file_idx + 1, diff.files.len())
+    } else {
+        String::new()
+    };
+    let summary_pill = if file.is_identical {
+        st.pill(PillKind::Neutral, &file.summary)
+    } else {
+        st.pill(PillKind::Info, &file.summary)
+    };
+    let header = Paragraph::new(Line::from(vec![
+        Span::raw(" "),
+        st.doc_chip(&file.path),
+        Span::styled(
+            format!(" {}{file_counter} ", file.path),
+            Style::default().add_modifier(Modifier::BOLD),
         ),
-        kv_line("Current folder", snap.cwd.display().to_string()),
+        Span::styled(
+            format!("{} → {}  ", file.from_short, file.to_short),
+            Style::default().fg(st.muted()),
+        ),
+        summary_pill,
+        Span::raw(" "),
+        st.pill(PillKind::Neutral, effective_mode.label()),
+    ]))
+    .block(st.pane_block(
+        format!("Diff · {} ({})", diff.commit_short, diff.commit_message),
+        false,
+    ));
+    frame.render_widget(header, chunks[0]);
+
+    let body_lines: Vec<Line<'static>> = match effective_mode {
+        DiffMode::Unified => file
+            .unified_lines
+            .iter()
+            .map(|l| style_unified_line(l, st))
+            .collect(),
+        DiffMode::Split => build_split_lines(
+            &file.unified_lines,
+            chunks[1].width.saturating_sub(2) as usize,
+            st,
+        ),
+    };
+
+    let diff_widget = Paragraph::new(body_lines)
+        .block(st.pane_block(
+            format!(
+                "{} view (s: toggle split/unified, f: next file)",
+                effective_mode.label()
+            ),
+            true,
+        ))
+        .scroll((diff.scroll, 0));
+    frame.render_widget(diff_widget, chunks[1]);
+}
+
+fn style_unified_line(line: &str, st: &TuiStyle) -> Line<'static> {
+    if line.starts_with("+++") || line.starts_with("---") {
+        Line::from(Span::styled(
+            line.to_owned(),
+            Style::default().fg(st.muted()),
+        ))
+    } else if line.starts_with("@@") {
+        Line::from(Span::styled(
+            line.to_owned(),
+            Style::default()
+                .fg(st.accent())
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if line.starts_with('+') {
+        Line::from(Span::styled(line.to_owned(), st.diff_add_style()))
+    } else if let Some(rest) = line.strip_prefix('-') {
+        Line::from(Span::styled(format!("−{rest}"), st.diff_del_style()))
+    } else {
+        Line::from(Span::raw(line.to_owned()))
+    }
+}
+
+fn build_split_lines(unified: &[String], inner_width: usize, st: &TuiStyle) -> Vec<Line<'static>> {
+    let half = inner_width.saturating_sub(3) / 2;
+    if half < 16 {
+        return unified.iter().map(|l| style_unified_line(l, st)).collect();
+    }
+    let mut out = Vec::new();
+    let mut dels: Vec<&str> = Vec::new();
+    let mut adds: Vec<&str> = Vec::new();
+
+    let flush_pairs = |dels: &mut Vec<&str>, adds: &mut Vec<&str>, out: &mut Vec<Line<'static>>| {
+        let n = dels.len().max(adds.len());
+        for i in 0..n {
+            let left = dels
+                .get(i)
+                .copied()
+                .map(|s| format!("−{}", s.strip_prefix('-').unwrap_or(s)));
+            let right = adds.get(i).copied().map(|s| s.to_owned());
+            let left_span = match left {
+                Some(s) => Span::styled(fit_cell(&s, half), st.diff_del_style()),
+                None => Span::raw(" ".repeat(half)),
+            };
+            let right_span = match right {
+                Some(s) => Span::styled(fit_cell(&s, half), st.diff_add_style()),
+                None => Span::raw(" ".repeat(half)),
+            };
+            out.push(Line::from(vec![
+                left_span,
+                Span::styled(" │ ", Style::default().fg(st.border())),
+                right_span,
+            ]));
+        }
+        dels.clear();
+        adds.clear();
+    };
+
+    for line in unified {
+        if line.starts_with("---") || line.starts_with("+++") {
+            flush_pairs(&mut dels, &mut adds, &mut out);
+            out.push(Line::from(Span::styled(
+                line.clone(),
+                Style::default().fg(st.muted()),
+            )));
+        } else if line.starts_with("@@") {
+            flush_pairs(&mut dels, &mut adds, &mut out);
+            out.push(Line::from(Span::styled(
+                line.clone(),
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else if line.starts_with('-') {
+            dels.push(line.as_str());
+        } else if line.starts_with('+') {
+            adds.push(line.as_str());
+        } else {
+            flush_pairs(&mut dels, &mut adds, &mut out);
+            let cell = fit_cell(line, half);
+            out.push(Line::from(vec![
+                Span::raw(cell.clone()),
+                Span::styled(" │ ", Style::default().fg(st.border())),
+                Span::raw(cell),
+            ]));
+        }
+    }
+    flush_pairs(&mut dels, &mut adds, &mut out);
+    out
+}
+
+fn fit_cell(text: &str, width: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(width).collect();
+    if chars.next().is_some() && width > 1 {
+        let mut trunc: String = taken.chars().take(width - 1).collect();
+        trunc.push('…');
+        trunc
+    } else {
+        let pad = width.saturating_sub(taken.chars().count());
+        format!("{taken}{}", " ".repeat(pad))
+    }
+}
+
+fn render_projects(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
+    let cols = split_two(area, 48, 52);
+    let snap = &app.snapshot;
+
+    let left_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{:<15} ", "Server"),
+                Style::default().fg(st.muted()),
+            ),
+            match snap.server_url.as_deref() {
+                Some(u) => st.pill(PillKind::Info, u),
+                None => st.pill(PillKind::Neutral, "not configured · press [l]"),
+            },
+        ]),
+        kv_line("Current folder", snap.cwd.display().to_string(), st),
         kv_line(
             "Project UUID",
             snap.project
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| "none".into()),
+            st,
         ),
-        kv_line("Active branch", snap.branch.clone()),
+        kv_line("Active branch", snap.branch.clone(), st),
         Line::from(""),
         Line::from(vec![
             Span::styled(
                 "[C] ",
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(st.accent())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("Clone a remote project by UUID"),
         ]),
         Line::from(vec![
             Span::styled(
+                "[f] ",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Fetch live server files & recent team activity"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "[s] ",
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(st.accent())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("Sync current branch with remote"),
@@ -1574,7 +3023,7 @@ fn render_projects(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(
                 "[l] ",
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(st.accent())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("Sign in / switch server"),
@@ -1582,24 +3031,27 @@ fn render_projects(frame: &mut Frame<'_>, area: Rect, app: &App) {
     ];
     frame.render_widget(
         Paragraph::new(left_lines)
-            .block(
-                Block::default()
-                    .title(" Project & Remote ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            )
+            .block(st.pane_block("Project & Remote", true))
             .wrap(Wrap { trim: false }),
         cols[0],
     );
+
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(cols[1]);
 
     let rows: Vec<Row<'_>> = snap
         .branches
         .iter()
         .map(|(name, commit)| {
-            let marker = if name == &snap.branch { "*" } else { " " };
+            let marker = if name == &snap.branch { "●" } else { " " };
             Row::new(vec![
                 Cell::from(format!("{marker} {name}")),
-                Cell::from(commit[..commit.len().min(12)].to_owned()),
+                Cell::from(Span::styled(
+                    commit[..commit.len().min(12)].to_owned(),
+                    Style::default().fg(st.warn()),
+                )),
             ])
         })
         .collect();
@@ -1610,46 +3062,106 @@ fn render_projects(frame: &mut Frame<'_>, area: Rect, app: &App) {
     .header(
         Row::new(["Branch", "Head"]).style(
             Style::default()
-                .fg(Color::Cyan)
+                .fg(st.accent())
                 .add_modifier(Modifier::BOLD),
         ),
     )
-    .block(
-        Block::default()
-            .title(format!(" Local Branches ({}) ", snap.branches.len()))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
+    .block(st.pane_block(format!("Local Branches ({})", snap.branches.len()), false));
+    frame.render_widget(table, right_chunks[0]);
+
+    let server_lines = if !snap.server_loaded {
+        vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                if snap.signed_in && snap.project.is_some() {
+                    "  Press [f] to fetch server files and team activity."
+                } else {
+                    "  Sign in ([l]) and open/clone a project to browse server files."
+                },
+                Style::default().fg(st.muted()),
+            )),
+        ]
+    } else {
+        let mut lines = Vec::new();
+        if snap.server_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No files returned for this project.",
+                Style::default().fg(st.muted()),
+            )));
+        } else {
+            for f in snap.server_files.iter().take(6) {
+                lines.push(Line::from(vec![
+                    Span::raw(" "),
+                    st.doc_chip(&f.title),
+                    Span::raw(format!(" {} ", f.title)),
+                    st.pill(PillKind::Neutral, &f.role),
+                ]));
+            }
+        }
+        if !snap.team_activity.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                " Recent team activity:",
+                Style::default()
+                    .fg(st.accent())
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for ev in snap.team_activity.iter().take(4) {
+                let badge = if ev.by_agent {
+                    st.pill(PillKind::Agent, "agent")
+                } else {
+                    st.pill(PillKind::Neutral, &ev.actor_name)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(" "),
+                    badge,
+                    Span::raw(format!(" {} {}", ev.document_title, ev.summary)),
+                ]));
+            }
+        }
+        lines
+    };
+    frame.render_widget(
+        Paragraph::new(server_lines)
+            .block(st.pane_block(
+                format!("Server Files ({}) & Activity", snap.server_files.len()),
+                false,
+            ))
+            .wrap(Wrap { trim: false }),
+        right_chunks[1],
     );
-    frame.render_widget(table, cols[1]);
 }
 
-fn render_agents(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_agents(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     let rows: Vec<Row<'_>> = app
         .snapshot
         .agents
         .iter()
         .map(|a| {
-            let (status_text, style) = if a.connected {
+            let status_span = if a.connected {
                 if a.write_enabled {
-                    ("connected (write)", Style::default().fg(Color::Yellow))
+                    st.pill(PillKind::Warn, "connected (write)")
                 } else {
-                    ("connected (read-only)", Style::default().fg(Color::Green))
+                    st.pill(PillKind::Agent, "connected (read-only)")
                 }
             } else if a.installed {
-                ("detected", Style::default().fg(Color::Cyan))
+                st.pill(PillKind::Info, "detected")
             } else {
-                ("not found", Style::default().fg(Color::DarkGray))
+                Span::styled(" not found ", Style::default().fg(st.muted()))
             };
             let cfg = a
                 .config_path
                 .as_deref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "-".into());
+                .unwrap_or_else(|| "—".into());
             Row::new(vec![
-                Cell::from(a.client),
+                Cell::from(Span::styled(
+                    a.client,
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
                 Cell::from(a.name),
-                Cell::from(status_text).style(style),
-                Cell::from(cfg),
+                Cell::from(Line::from(status_span)),
+                Cell::from(Span::styled(cfg, Style::default().fg(st.muted()))),
             ])
         })
         .collect();
@@ -1659,24 +3171,22 @@ fn render_agents(frame: &mut Frame<'_>, area: Rect, app: &App) {
         [
             Constraint::Length(16),
             Constraint::Length(16),
-            Constraint::Length(23),
+            Constraint::Length(25),
             Constraint::Min(20),
         ],
     )
     .header(
         Row::new(["Client", "Name", "Status", "Config"]).style(
             Style::default()
-                .fg(Color::Cyan)
+                .fg(st.accent())
                 .add_modifier(Modifier::BOLD),
         ),
     )
-    .block(
-        Block::default()
-            .title(" AI Agent Connectors (Enter/Space: connect read-only, x: disconnect) ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    )
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    .block(st.pane_block(
+        "AI Agent Connectors (Enter: connect RO · A: connect all · x: disconnect)",
+        true,
+    ))
+    .row_highlight_style(st.selection_style());
 
     let mut state = TableState::default().with_selected(if app.snapshot.agents.is_empty() {
         None
@@ -1686,7 +3196,7 @@ fn render_agents(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_stateful_widget(table, area, &mut state);
 }
 
-fn render_doctor(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_doctor(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(6), Constraint::Length(4)])
@@ -1697,17 +3207,15 @@ fn render_doctor(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .doctor_checks
         .iter()
         .map(|c| {
-            let (badge, color) = match c.status {
-                CheckStatus::Ok => ("[ok]  ", Color::Green),
-                CheckStatus::Warn => ("[warn]", Color::Yellow),
-                CheckStatus::Err => ("[err] ", Color::Red),
-                CheckStatus::Info => ("[info]", Color::Cyan),
+            let pill = match c.status {
+                CheckStatus::Ok => st.pill(PillKind::Ok, "ok"),
+                CheckStatus::Warn => st.pill(PillKind::Warn, "warn"),
+                CheckStatus::Err => st.pill(PillKind::Bad, "err"),
+                CheckStatus::Info => st.pill(PillKind::Info, "info"),
             };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{badge} "),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
+                pill,
+                Span::raw(" "),
                 Span::styled(
                     format!("{:<15} ", c.label),
                     Style::default().add_modifier(Modifier::BOLD),
@@ -1718,13 +3226,9 @@ fn render_doctor(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .collect();
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .title(" Doctor Checks (r: run live checks) ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .block(st.pane_block("Doctor Checks (r: live probe)", true))
+        .highlight_style(st.selection_style())
+        .highlight_symbol("› ");
     let mut state = ListState::default().with_selected(if app.snapshot.doctor_checks.is_empty() {
         None
     } else {
@@ -1739,178 +3243,436 @@ fn render_doctor(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .and_then(|c| c.fix.as_deref())
         .map(|cmd| {
             Line::from(vec![
-                Span::styled("Next: run ", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Next: run ", Style::default().fg(st.muted())),
                 Span::styled(
                     format!("`{cmd}`"),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(st.accent())
                         .add_modifier(Modifier::BOLD),
                 ),
             ])
         })
         .unwrap_or_else(|| {
             Line::from(Span::styled(
-                "No action needed for this check.",
-                Style::default().fg(Color::Green),
+                " ✓ No action needed for this check.",
+                Style::default().fg(st.ok()),
             ))
         });
-    let fix_box = Paragraph::new(fix_line).block(
-        Block::default()
-            .title(" Suggested Fix ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
+    let fix_box = Paragraph::new(fix_line).block(st.pane_block("Suggested Fix", false));
     frame.render_widget(fix_box, rows[1]);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     let mut lines = Vec::new();
-    if let Some((kind, ref msg)) = app.banner {
-        let color = match kind {
-            BannerKind::Ok => Color::Green,
-            BannerKind::Info => Color::Cyan,
-            BannerKind::Err => Color::Red,
-        };
-        let prefix = match kind {
-            BannerKind::Ok => "[ok] ",
-            BannerKind::Info => "[info] ",
-            BannerKind::Err => "[err] ",
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                prefix,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(msg.clone()),
-        ]));
-    }
-
-    let keys = if app.show_welcome {
-        " l Sign in  |  c Clone  |  i Init repo  |  a AI agents  |  d Doctor  |  Enter Tabs  |  q Quit"
+    let ch = if st.profile == ColorProfile::Plain {
+        "-"
     } else {
-        match app.tab {
-            Tab::Overview => {
-                " a Stage  |  c Commit  |  s Sync  |  i Init  |  l Login  |  1-5 Tabs  |  r Refresh  |  q Quit"
-            }
-            Tab::History => " Up/Down Navigate  |  1-5 Tabs  |  r Refresh  |  q Quit",
-            Tab::Projects => {
-                " C Clone  |  s Sync  |  l Login  |  1-5 Tabs  |  r Refresh  |  q Quit"
-            }
-            Tab::Agents => {
-                " Up/Down Select  |  Enter/Space Connect (read-only)  |  x Disconnect  |  1-5 Tabs  |  q Quit"
-            }
-            Tab::Doctor => " Up/Down Inspect  |  r Live probe  |  1-5 Tabs  |  q Quit",
-        }
+        "─"
     };
     lines.push(Line::from(Span::styled(
-        keys,
-        Style::default().fg(Color::DarkGray),
+        ch.repeat(area.width as usize),
+        Style::default().fg(st.border()),
     )));
+
+    if let Some((kind, ref msg)) = app.banner {
+        let pill = match kind {
+            BannerKind::Ok => st.pill(PillKind::Ok, "ok"),
+            BannerKind::Info => st.pill(PillKind::Info, "info"),
+            BannerKind::Err => st.pill(PillKind::Bad, "err"),
+        };
+        lines.push(Line::from(vec![pill, Span::raw(format!(" {msg}"))]));
+    }
+
+    let hint_pairs: &[(&str, &str)] = if app.show_welcome {
+        &[
+            ("l", "sign in"),
+            ("c", "clone"),
+            ("i", "init"),
+            ("a", "agents"),
+            ("d", "doctor"),
+            ("ctrl+k", "commands"),
+            ("t", "theme"),
+            ("q", "quit"),
+        ]
+    } else {
+        match app.tab {
+            Tab::Overview => &[
+                ("a", "stage"),
+                ("u", "unstage"),
+                ("c", "commit"),
+                ("s", "sync"),
+                ("ctrl+k", "commands"),
+                ("t", "theme"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
+            Tab::History => &[
+                ("↑↓", "select"),
+                ("d/enter", "diff"),
+                ("r", "refresh"),
+                ("ctrl+k", "commands"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
+            Tab::Diff => &[
+                ("↑↓", "scroll"),
+                ("s", "split/unified"),
+                ("f", "next file"),
+                ("esc", "back"),
+                ("ctrl+k", "commands"),
+                ("q", "quit"),
+            ],
+            Tab::Projects => &[
+                ("C", "clone"),
+                ("f", "server files"),
+                ("s", "sync"),
+                ("l", "login"),
+                ("ctrl+k", "commands"),
+                ("q", "quit"),
+            ],
+            Tab::Agents => &[
+                ("↑↓", "select"),
+                ("enter", "connect RO"),
+                ("A", "connect all"),
+                ("x", "disconnect"),
+                ("ctrl+k", "commands"),
+                ("q", "quit"),
+            ],
+            Tab::Doctor => &[
+                ("↑↓", "inspect"),
+                ("r", "live probe"),
+                ("ctrl+k", "commands"),
+                ("t", "theme"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
+        }
+    };
+
+    let mut spans = Vec::new();
+    for (idx, (k, desc)) in hint_pairs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(st.border())));
+        }
+        spans.push(Span::styled(
+            (*k).to_owned(),
+            Style::default()
+                .fg(st.accent())
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {desc}"),
+            Style::default().fg(st.muted()),
+        ));
+    }
+    lines.push(Line::from(spans));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, prompt: &Prompt) {
-    let height = match prompt {
-        Prompt::CloneProject { .. } => 10,
-        _ => 6,
-    };
-    let popup = centered_rect(64, height, area);
-    frame.render_widget(Clear, popup);
+fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
+    match &app.prompt {
+        Prompt::StageFile { input, selected } => {
+            let candidates = app.filtered_workspace_files(input);
+            let popup = centered_rect(72, 16, area);
+            frame.render_widget(Clear, popup);
 
-    let (title, body) = match prompt {
-        Prompt::StageFile { input } => (
-            " Stage File ",
-            vec![
-                Line::from("File path relative to working directory:"),
+            let block = st.modal_block("Stage File (filter or type path)");
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(4),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            let input_line = Line::from(vec![
+                Span::styled(" Path / filter: ", Style::default().fg(st.muted())),
+                Span::styled(
+                    format!("{input}_"),
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(input_line), chunks[0]);
+
+            if candidates.is_empty() {
+                let msg = if input.trim().is_empty() {
+                    " No supported documents found in this folder — type a relative path."
+                } else {
+                    " No matching file in scan — press Enter to stage typed path directly."
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        msg,
+                        Style::default().fg(st.muted()),
+                    ))),
+                    chunks[1],
+                );
+            } else {
+                let items: Vec<ListItem<'_>> = candidates
+                    .iter()
+                    .map(|f| {
+                        let mut spans = vec![
+                            st.doc_chip(&f.rel_path),
+                            Span::raw(format!(" {} ", f.rel_path)),
+                            Span::styled(
+                                format_bytes(f.size_bytes),
+                                Style::default().fg(st.muted()),
+                            ),
+                        ];
+                        if f.staged {
+                            spans.push(Span::raw(" "));
+                            spans.push(st.pill(PillKind::Ok, "staged"));
+                        }
+                        ListItem::new(Line::from(spans))
+                    })
+                    .collect();
+                let list = List::new(items)
+                    .highlight_style(st.selection_style())
+                    .highlight_symbol("› ");
+                let mut state = ListState::default().with_selected(Some(*selected));
+                frame.render_stateful_widget(list, chunks[1], &mut state);
+            }
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " ↑↓ select · Enter stage · Esc cancel",
+                    Style::default().fg(st.muted()),
+                ))),
+                chunks[2],
+            );
+        }
+        Prompt::CommandPalette { query, selected } => {
+            let matches = App::filtered_palette_commands(query);
+            let popup = centered_rect(68, 17, area);
+            frame.render_widget(Clear, popup);
+
+            let block = st.modal_block("Command Palette");
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(4),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        " › ",
+                        Style::default()
+                            .fg(st.accent())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{query}_"),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                ])),
+                chunks[0],
+            );
+
+            let items: Vec<ListItem<'_>> = matches
+                .iter()
+                .map(|c| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!(" {:<32} ", c.label),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("[{}] ", c.shortcut),
+                            Style::default().fg(st.accent()),
+                        ),
+                        Span::styled(c.hint, Style::default().fg(st.muted())),
+                    ]))
+                })
+                .collect();
+            let list = List::new(items)
+                .highlight_style(st.selection_style())
+                .highlight_symbol("▸");
+            let mut state = ListState::default().with_selected(if matches.is_empty() {
+                None
+            } else {
+                Some(*selected)
+            });
+            frame.render_stateful_widget(list, chunks[1], &mut state);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " ↑↓ navigate · Enter run · Esc close",
+                    Style::default().fg(st.muted()),
+                ))),
+                chunks[2],
+            );
+        }
+        Prompt::Help => {
+            let popup = centered_rect(68, 17, area);
+            frame.render_widget(Clear, popup);
+            let rows = [
+                (
+                    "1 - 6 / Tab",
+                    "Switch between Overview, History, Diff, Projects, AI Agents, Doctor",
+                ),
+                ("Ctrl+K or :", "Open floating Command Palette"),
+                ("j / k / ↑ / ↓", "Move selection or scroll diff"),
+                (
+                    "a / u / c / s",
+                    "Stage file picker, unstage all, commit, sync (Overview)",
+                ),
+                (
+                    "d / Enter",
+                    "Open block-level Diff from History; toggle split/unified with s",
+                ),
+                (
+                    "f / C",
+                    "Fetch live server files & activity / Clone project (Projects)",
+                ),
+                (
+                    "Enter / A / x",
+                    "Connect agent RO / Connect all detected / Disconnect (AI Agents)",
+                ),
+                (
+                    "r / t",
+                    "Refresh (live probe on Doctor) / Cycle theme (auto/dark/light)",
+                ),
+                (
+                    "l / ? / q",
+                    "Browser sign-in / Help / Quit (Esc returns from Diff)",
+                ),
+            ];
+            let mut lines = vec![Line::from("")];
+            for (k, desc) in rows {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {k:<15} "),
+                        Style::default()
+                            .fg(st.accent())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(desc),
+                ]));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Press Esc or ? to close.",
+                Style::default().fg(st.muted()),
+            )));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(st.modal_block("Keyboard Shortcuts"))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        Prompt::CommitMessage { input } => {
+            let popup = centered_rect(64, 7, area);
+            frame.render_widget(Clear, popup);
+            let body = vec![
+                Line::from(" Commit message:"),
                 Line::from(Span::styled(
-                    format!("> {input}_"),
-                    Style::default().fg(Color::Cyan),
+                    format!(" › {input}_"),
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
                 )),
+                Line::from(""),
                 Line::from(Span::styled(
-                    "Enter: stage   Esc: cancel",
-                    Style::default().fg(Color::DarkGray),
+                    " Enter: sign & commit · Esc: cancel",
+                    Style::default().fg(st.muted()),
                 )),
-            ],
-        ),
-        Prompt::CommitMessage { input } => (
-            " Commit Staged Files ",
-            vec![
-                Line::from("Commit message:"),
+            ];
+            frame.render_widget(
+                Paragraph::new(body)
+                    .block(st.modal_block("Commit Staged Files"))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        Prompt::LoginUrl { input } => {
+            let popup = centered_rect(64, 7, area);
+            frame.render_widget(Clear, popup);
+            let body = vec![
+                Line::from(" Dynodoc server URL:"),
                 Line::from(Span::styled(
-                    format!("> {input}_"),
-                    Style::default().fg(Color::Cyan),
+                    format!(" › {input}_"),
+                    Style::default()
+                        .fg(st.accent())
+                        .add_modifier(Modifier::BOLD),
                 )),
+                Line::from(""),
                 Line::from(Span::styled(
-                    "Enter: sign & commit   Esc: cancel",
-                    Style::default().fg(Color::DarkGray),
+                    " Enter: start browser login · Esc: cancel",
+                    Style::default().fg(st.muted()),
                 )),
-            ],
-        ),
-        Prompt::LoginUrl { input } => (
-            " Sign In With Browser ",
-            vec![
-                Line::from("Dynodoc server URL:"),
-                Line::from(Span::styled(
-                    format!("> {input}_"),
-                    Style::default().fg(Color::Cyan),
-                )),
-                Line::from(Span::styled(
-                    "Enter: start browser login   Esc: cancel",
-                    Style::default().fg(Color::DarkGray),
-                )),
-            ],
-        ),
+            ];
+            frame.render_widget(
+                Paragraph::new(body)
+                    .block(st.modal_block("Sign In With Browser"))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
         Prompt::CloneProject {
             url,
             project,
             dir,
             field,
         } => {
+            let popup = centered_rect(66, 10, area);
+            frame.render_widget(Clear, popup);
             let marker = |idx: usize, val: &str| {
                 if *field == idx {
-                    Span::styled(format!("> {val}_"), Style::default().fg(Color::Cyan))
+                    Span::styled(
+                        format!("› {val}_"),
+                        Style::default()
+                            .fg(st.accent())
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else {
                     Span::raw(format!("  {val}"))
                 }
             };
-            (
-                " Clone Project ",
-                vec![
-                    Line::from(vec![Span::raw("Server URL:   "), marker(0, url)]),
-                    Line::from(vec![Span::raw("Project UUID: "), marker(1, project)]),
-                    Line::from(vec![Span::raw("Folder (opt): "), marker(2, dir)]),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "Tab: next field   Enter: clone   Esc: cancel",
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                ],
-            )
+            let body = vec![
+                Line::from(vec![Span::raw(" Server URL:   "), marker(0, url)]),
+                Line::from(vec![Span::raw(" Project UUID: "), marker(1, project)]),
+                Line::from(vec![Span::raw(" Folder (opt): "), marker(2, dir)]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Tab: next field · Enter: clone · Esc: cancel",
+                    Style::default().fg(st.muted()),
+                )),
+            ];
+            frame.render_widget(
+                Paragraph::new(body)
+                    .block(st.modal_block("Clone Project"))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
         }
-        Prompt::None => return,
-    };
-
-    let widget = Paragraph::new(body)
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .wrap(Wrap { trim: false });
-    frame.render_widget(widget, popup);
+        Prompt::None => {}
+    }
 }
 
-fn kv_line(key: &str, value: String) -> Line<'static> {
+fn kv_line(key: &str, value: String, st: &TuiStyle) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{key:<13} "), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{key:<13} "), Style::default().fg(st.muted())),
         Span::raw(value),
     ])
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let width = ((area.width as u32 * percent_x as u32) / 100)
-        .clamp(36.min(area.width as u32), area.width as u32) as u16;
+        .clamp(40.min(area.width as u32), area.width as u32) as u16;
     let h = height.min(area.height);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
@@ -1959,6 +3721,22 @@ mod tests {
                 vec![]
             },
             staged: vec![],
+            workspace_files: if with_setup {
+                vec![
+                    WorkspaceFile {
+                        rel_path: "contract.docx".into(),
+                        size_bytes: 24_576,
+                        staged: false,
+                    },
+                    WorkspaceFile {
+                        rel_path: "budget.xlsx".into(),
+                        size_bytes: 12_288,
+                        staged: false,
+                    },
+                ]
+            } else {
+                vec![]
+            },
             commits: if with_setup {
                 vec![
                     CommitSummary {
@@ -2015,6 +3793,9 @@ mod tests {
                     fix: Some("dynodoc login".into()),
                 },
             ],
+            server_files: vec![],
+            team_activity: vec![],
+            server_loaded: false,
         }
     }
 
@@ -2027,6 +3808,7 @@ mod tests {
         terminal.draw(|f| draw(f, &app)).unwrap();
         let text = buffer_text(&terminal);
         assert!(text.contains("Dynodoc"), "{text}");
+        assert!(text.contains("╭"), "expected rounded borders: {text}");
         assert!(text.contains("Sign in with browser"), "{text}");
         assert!(text.contains("Clone project"), "{text}");
         assert!(text.contains("Run doctor"), "{text}");
@@ -2034,26 +3816,33 @@ mod tests {
     }
 
     #[test]
-    fn tabs_navigation_history_preview_agents_and_doctor_render_headlessly() {
+    fn tabs_navigation_history_diff_projects_agents_and_doctor_render_headlessly() {
         let mut app = App::new(sample_snapshot(true));
+        app.color_profile = ColorProfile::TrueColor;
         assert!(!app.show_welcome);
         assert_eq!(app.tab, Tab::Overview);
 
-        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(115, 32)).unwrap();
 
-        // 1. Overview
+        // 1. Overview (with detected workspace docs + document chips)
         terminal.draw(|f| draw(f, &app)).unwrap();
         let overview = buffer_text(&terminal);
         assert!(overview.contains("signed in"), "{overview}");
         assert!(overview.contains("Workspace"), "{overview}");
+        assert!(overview.contains("contract.docx"), "{overview}");
+        assert!(overview.contains(" W "), "{overview}");
 
-        // 2. History + arrow navigation
+        // 2. History + arrow navigation + diff jump
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.tab, Tab::History);
         terminal.draw(|f| draw(f, &app)).unwrap();
         let hist1 = buffer_text(&terminal);
         assert!(hist1.contains("Second draft"), "{hist1}");
         assert!(hist1.contains("report.docx"), "{hist1}");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('d'))),
+            PendingAction::LoadCommitDiff(0)
+        );
 
         app.handle_key(key(KeyCode::Down));
         assert_eq!(app.history_idx, 1);
@@ -2062,14 +3851,49 @@ mod tests {
         assert!(hist2.contains("Initial draft"), "{hist2}");
         assert!(hist2.contains("notes.md"), "{hist2}");
 
-        // 3. Projects
+        // 3. Diff tab (split + unified toggle)
+        app.diff = Some(CommitDiffState {
+            commit_short: "aaaaaaaaaa".into(),
+            commit_message: "Second draft".into(),
+            files: vec![FileDiffView {
+                path: "report.docx".into(),
+                from_short: "bbbbbbbbbb".into(),
+                to_short: "aaaaaaaaaa".into(),
+                is_identical: false,
+                summary: "1 block changed".into(),
+                unified_lines: vec![
+                    "@@ -1 +1 @@".into(),
+                    "-Invoices payable in 30 days.".into(),
+                    "+Invoices payable in 45 days.".into(),
+                ],
+            }],
+            file_idx: 0,
+            scroll: 0,
+            mode: DiffMode::Split,
+        });
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.tab, Tab::Diff);
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let split_text = buffer_text(&terminal);
+        assert!(split_text.contains("30 days"), "{split_text}");
+        assert!(split_text.contains("45 days"), "{split_text}");
+        assert!(split_text.contains("split"), "{split_text}");
+        app.handle_key(key(KeyCode::Char('s')));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        assert!(buffer_text(&terminal).contains("unified"));
+
+        // 4. Projects
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Projects);
         terminal.draw(|f| draw(f, &app)).unwrap();
         let proj = buffer_text(&terminal);
         assert!(proj.contains("Local Branches"), "{proj}");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('f'))),
+            PendingAction::FetchServerOverview
+        );
 
-        // 4. AI Agents connect & disconnect actions
+        // 5. AI Agents connect, connect-all & disconnect actions
         app.handle_key(key(KeyCode::Right));
         assert_eq!(app.tab, Tab::Agents);
         terminal.draw(|f| draw(f, &app)).unwrap();
@@ -2080,15 +3904,19 @@ mod tests {
             app.handle_key(key(KeyCode::Enter)),
             PendingAction::ConnectAgent("cursor".into())
         );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('A'))),
+            PendingAction::ConnectAllAgents
+        );
         app.handle_key(key(KeyCode::Down));
         assert_eq!(
             app.handle_key(key(KeyCode::Char('x'))),
             PendingAction::DisconnectAgent("codex".into())
         );
 
-        // 5. Doctor tab renders checks and fix command
+        // 6. Doctor tab renders checks and fix command
         assert_eq!(
-            app.handle_key(key(KeyCode::Char('5'))),
+            app.handle_key(key(KeyCode::Char('6'))),
             PendingAction::RefreshDoctorLive
         );
         assert_eq!(app.tab, Tab::Doctor);
@@ -2100,28 +3928,61 @@ mod tests {
     }
 
     #[test]
-    fn inline_prompts_cancel_on_esc_and_quit_works_cleanly() {
+    fn interactive_file_picker_command_palette_help_and_narrow_layout_work() {
         let mut app = App::new(sample_snapshot(true));
+        app.color_profile = ColorProfile::TrueColor;
         let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
 
-        // Stage prompt
+        // Pick second discovered file via Down + Enter
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::Down));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let picker = buffer_text(&terminal);
+        assert!(picker.contains("Stage File"), "{picker}");
+        assert!(picker.contains("budget.xlsx"), "{picker}");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            PendingAction::StageFile("budget.xlsx".into())
+        );
+
+        // Typing a custom path not in discovered files stages that literal path
         app.handle_key(key(KeyCode::Char('a')));
         for ch in "notes.md".chars() {
             app.handle_key(key(KeyCode::Char(ch)));
         }
-        terminal.draw(|f| draw(f, &app)).unwrap();
-        assert!(buffer_text(&terminal).contains("Stage File"));
         assert_eq!(
             app.handle_key(key(KeyCode::Enter)),
             PendingAction::StageFile("notes.md".into())
         );
 
-        // Commit prompt cancelled by Esc without quitting
-        app.handle_key(key(KeyCode::Char('c')));
-        app.handle_key(key(KeyCode::Char('H')));
+        // Command palette via Ctrl+K filters and executes commands
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        for ch in "sync".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        assert!(buffer_text(&terminal).contains("Command Palette"));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), PendingAction::Sync);
+
+        // Help modal opens on `?` and closes on Esc without quitting
+        app.handle_key(key(KeyCode::Char('?')));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        assert!(buffer_text(&terminal).contains("Keyboard Shortcuts"));
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.prompt, Prompt::None);
         assert!(!app.should_quit);
+
+        // Theme toggle cycles Auto -> Dark -> Light -> Auto
+        let initial_mode = app.theme_mode;
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_ne!(app.theme_mode, initial_mode);
+
+        // Narrow 60x24 terminal renders cleanly without panicking
+        let mut narrow = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        for tab in Tab::ALL {
+            app.tab = tab;
+            narrow.draw(|f| draw(f, &app)).unwrap();
+        }
 
         // Ctrl+C quits immediately
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));

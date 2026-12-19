@@ -14,7 +14,7 @@ use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::ui::Ui;
+use crate::ui::{PillKind, Ui};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -182,19 +182,19 @@ pub fn run(action: AgentAction, json_output: bool) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            println!("{}", ui.heading("AI agent MCP connectors"));
+            println!("{}", ui.brand_header("AI agent MCP connectors"));
             println!();
             let rows: Vec<Vec<String>> = statuses
                 .iter()
                 .map(|s| {
                     let state = if s.connected {
                         if s.write_enabled {
-                            ui.yellow("connected (write)")
+                            ui.pill(PillKind::Warn, "connected · write")
                         } else {
-                            ui.green("connected (read-only)")
+                            ui.pill(PillKind::Agent, "connected · RO")
                         }
                     } else if s.installed {
-                        ui.cyan("detected")
+                        ui.pill(PillKind::Info, "detected")
                     } else {
                         ui.dim("not found")
                     };
