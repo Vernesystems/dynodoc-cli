@@ -23,8 +23,10 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
 cryptoki = "0.12"
 hex = "0.4"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

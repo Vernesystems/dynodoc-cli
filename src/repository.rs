@@ -1183,44 +1183,86 @@ pub async fn run_status(
             }))?
         );
     } else {
-        println!(
-            "repo:     {}",
-            discovered.as_deref().filter(|p| p.is_file()).map_or_else(
-                || "(not initialized — run `dynodoc init`)".into(),
-                |p| p.display().to_string()
-            )
+        let ui = crate::ui::Ui::stdout();
+        let repo_display = discovered.as_deref().filter(|p| p.is_file()).map_or_else(
+            || ui.yellow("(not initialized)"),
+            |p| p.display().to_string(),
         );
-        if let Some(pid) = project {
-            println!("project:  {pid}");
-        }
-        println!(
-            "branch:   {branch}{}",
+        let branch_display = format!(
+            "{}{}",
+            ui.cyan(&branch),
             head.as_ref()
                 .and_then(|h| h["commit"].as_str())
                 .map_or_else(
-                    || " (no commits)".into(),
-                    |c| format!(" @ {}", &c[..c.len().min(12)])
+                    || ui.dim(" (no commits)"),
+                    |c| format!(" {}", ui.dim(&format!("@ {}", &c[..c.len().min(12)])))
                 )
         );
+        let remote_display = match cfg.remote.as_deref() {
+            Some(r) => {
+                let p = Path::new(r);
+                if p.is_file() {
+                    std::fs::read(p)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<crate::sync::http::Remote>(&b).ok())
+                        .map(|rem| rem.url)
+                        .unwrap_or_else(|| r.to_owned())
+                } else {
+                    r.to_owned()
+                }
+            }
+            None => ui.dim("(not connected)"),
+        };
+        let key_display = key.as_deref().map_or_else(
+            || ui.dim("(none)"),
+            |p| {
+                let (prot, _) = crate::signing::describe(p);
+                format!("{} {}", p.display(), ui.dim(&format!("({prot})")))
+            },
+        );
+
+        let mut rows: Vec<(&str, String)> = vec![("repo", repo_display)];
+        if let Some(pid) = project {
+            rows.push(("project", pid.to_string()));
+        }
+        rows.push(("branch", branch_display));
         if branch_count > 0 {
-            println!("branches: {branch_count}");
+            rows.push(("branches", branch_count.to_string()));
         }
         if !staged_files.is_empty() {
-            println!("staged:   {}", staged_files.join(", "));
+            rows.push((
+                "staged",
+                ui.green(&format!(
+                    "{} ({})",
+                    staged_files.len(),
+                    staged_files.join(", ")
+                )),
+            ));
         }
-        println!(
-            "remote:   {}",
-            cfg.remote
-                .as_deref()
-                .unwrap_or("(not connected — run `dynodoc login <URL>`)")
-        );
-        println!(
-            "key:      {}",
-            key.as_deref().map_or_else(
-                || "(none — run `dynodoc login <URL>`)".into(),
-                |p| p.display().to_string()
-            )
-        );
+        rows.push(("remote", remote_display));
+        rows.push(("key", key_display));
+        if let Some(ref ak) = cfg.agent_key {
+            let (prot, _) = crate::signing::describe(ak);
+            rows.push((
+                "agent key",
+                format!("{} {}", ak.display(), ui.dim(&format!("({prot})"))),
+            ));
+        }
+        println!("{}", ui.kv_panel(Some("Workspace status"), &rows));
+
+        if !discovered.as_deref().is_some_and(Path::is_file) {
+            println!();
+            println!("{}", ui.next_step("dynodoc init"));
+        } else if !staged_files.is_empty() {
+            println!();
+            println!(
+                "{}",
+                ui.next_step("dynodoc commit -m \"Describe your changes\"")
+            );
+        } else if cfg.remote.is_none() {
+            println!();
+            println!("{}", ui.next_step("dynodoc login"));
+        }
     }
     Ok(())
 }
@@ -2742,21 +2784,28 @@ pub async fn local_log(
 }
 
 pub fn format_local_log_text(result: &LocalLogResult) -> String {
+    let ui = crate::ui::Ui::stdout();
     let mut out = String::new();
     out.push_str(&format!(
-        "First-parent history for project {} at commit {}:\n\n",
-        result.project,
-        result.head.as_str()
+        "{}\n\n",
+        ui.heading(&format!(
+            "First-parent history for project {} at commit {}:",
+            result.project,
+            result.head.as_str()
+        ))
     ));
 
     if result.entries.is_empty() {
-        out.push_str("No commits found.\n");
+        out.push_str(&format!("{}\n", ui.info("No commits found.")));
     } else {
         for (i, entry) in result.entries.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
             }
-            out.push_str(&format!("commit {}\n", entry.address.as_str()));
+            out.push_str(&format!(
+                "{}\n",
+                ui.yellow(&format!("commit {}", entry.address.as_str()))
+            ));
             if entry.parents.len() > 1 {
                 let parents_str = entry
                     .parents
@@ -2764,20 +2813,29 @@ pub fn format_local_log_text(result: &LocalLogResult) -> String {
                     .map(|p| p.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                out.push_str(&format!("Merge: {}\n", parents_str));
+                out.push_str(&format!("{}\n", ui.dim(&format!("Merge: {parents_str}"))));
             } else if let Some(parent) = entry.parents.first() {
-                out.push_str(&format!("Parent: {}\n", parent.as_str()));
+                out.push_str(&format!(
+                    "{}\n",
+                    ui.dim(&format!("Parent: {}", parent.as_str()))
+                ));
             }
-            out.push_str(&format!("Author: {}\n", entry.author_key));
+            out.push_str(&format!(
+                "{}\n",
+                ui.dim(&format!("Author: {}", entry.author_key))
+            ));
             let formatted_date = chrono::DateTime::from_timestamp_millis(entry.authored_at_ms)
                 .map(|dt| dt.to_rfc3339())
                 .unwrap_or_else(|| entry.authored_at_ms.to_string());
-            out.push_str(&format!("Date:   {}\n", formatted_date));
+            out.push_str(&format!(
+                "{}\n",
+                ui.dim(&format!("Date:   {formatted_date}"))
+            ));
             out.push('\n');
             match &entry.message {
                 engine_core::repository::log::BoundedMessage::Value(msg) => {
                     for line in msg.lines() {
-                        out.push_str(&format!("    {}\n", line));
+                        out.push_str(&format!("    {line}\n"));
                     }
                     if msg.is_empty() {
                         out.push('\n');
@@ -2785,8 +2843,11 @@ pub fn format_local_log_text(result: &LocalLogResult) -> String {
                 }
                 engine_core::repository::log::BoundedMessage::Omitted(omitted) => {
                     out.push_str(&format!(
-                        "    [omitted: {} bytes, sha256: {}]\n",
-                        omitted.bytes, omitted.sha256
+                        "    {}\n",
+                        ui.dim(&format!(
+                            "[omitted: {} bytes, sha256: {}]",
+                            omitted.bytes, omitted.sha256
+                        ))
                     ));
                 }
             }
@@ -2796,15 +2857,16 @@ pub fn format_local_log_text(result: &LocalLogResult) -> String {
     if result.more {
         if let Some(ref cursor) = result.next_cursor {
             out.push_str(&format!(
-                "\nMore commits available. Next cursor: {}\n",
-                cursor
+                "\n{}\n",
+                ui.hint(&format!("More commits available. Next cursor: {cursor}"))
             ));
         }
     }
 
-    out.push_str(
-        "\nNote: First-parent history is not an exhaustive DAG traversal or independent proof of completeness.\n",
-    );
+    out.push_str(&format!(
+        "\n{}\n",
+        ui.hint("Note: First-parent history is not an exhaustive DAG traversal or independent proof of completeness.")
+    ));
     out
 }
 
@@ -5300,7 +5362,7 @@ mod tests {
         .expect("clap parsing state-export-verify");
 
         match parsed.command {
-            Command::Verify {
+            Some(Command::Verify {
                 action:
                     VerifyAction::StateExport {
                         file,
@@ -5309,7 +5371,7 @@ mod tests {
                         path,
                         ..
                     },
-            } => {
+            }) => {
                 assert_eq!(file, export_out);
                 assert_eq!(project, f.project);
                 assert_eq!(expect_commit, c1.as_str());
@@ -5334,9 +5396,9 @@ mod tests {
         .expect("clap parsing state-export-verify with alias");
         assert!(matches!(
             parsed_alias.command,
-            Command::Verify {
+            Some(Command::Verify {
                 action: VerifyAction::StateExport { .. }
-            }
+            })
         ));
 
         // 1c. Missing required flags fails clap parsing
@@ -7995,10 +8057,10 @@ mod tests {
         .expect("clap parsing repo attest-state");
         assert!(matches!(
             parsed_attest.command,
-            Command::Repo {
+            Some(Command::Repo {
                 action: Action::AttestState { .. },
                 ..
-            }
+            })
         ));
 
         let parsed_verify = Cli::try_parse_from([
@@ -8020,9 +8082,9 @@ mod tests {
         .expect("clap parsing state-export-verify with attestation options");
         assert!(matches!(
             parsed_verify.command,
-            Command::Verify {
+            Some(Command::Verify {
                 action: VerifyAction::StateExport { .. }
-            }
+            })
         ));
 
         // 10. Clean up

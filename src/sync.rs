@@ -77,13 +77,13 @@ pub struct Options {
     #[arg(long, global = true, value_enum, requires = "transparency_policy")]
     pub(crate) require_level: Option<RequiredLevel>,
     #[command(subcommand)]
-    pub(crate) action: Action,
+    pub(crate) action: Option<Action>,
 }
 fn parse_address(s: &str) -> Result<Address, String> {
     Address::try_from(s.to_string()).map_err(|e| e.to_string())
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 pub enum Action {
     /// Retrieve a bounded page or full chain of first-parent commit history.
     Log {
@@ -117,12 +117,12 @@ pub enum Action {
         #[arg(long)]
         publish_only: bool,
     },
-    /// Publish commits to the remote branch (`--plan FILE`, or interactive prompt on a TTY).
+    /// Publish commits to the remote branch (`--plan FILE`, or auto-plan and push directly).
     Push {
-        /// Reviewed plan file from `sync plan`. Required when non-interactive.
+        /// Reviewed plan file from `sync plan` (optional; auto-plans when omitted).
         #[arg(long)]
         plan: Option<PathBuf>,
-        /// Target commit address or branch name when pushing interactively without `--plan`.
+        /// Target commit address or branch name when pushing without `--plan`.
         #[arg(conflicts_with = "plan")]
         target: Option<String>,
     },
@@ -231,14 +231,14 @@ struct Plan {
 ///   no action: `sync` has no review command, so a pushing client can never approve
 ///   by accident. A command that records a review decision must ask for exactly
 ///   `history:review` and not `history:write`.
-fn device_scopes(action: &Action) -> Vec<String> {
+fn device_scopes(action: Option<&Action>) -> Vec<String> {
     let mut scopes = vec!["history:read".to_owned()];
     if matches!(
         action,
-        Action::Push { .. }
-            | Action::Release {
+        None | Some(Action::Push { .. })
+            | Some(Action::Release {
                 action: ReleaseAction::Create { .. }
-            }
+            })
     ) {
         scopes.push("history:write".to_owned());
     }
@@ -263,9 +263,24 @@ fn resolve_credentials(
     key_path: Option<&Path>,
     remote: Remote,
 ) -> anyhow::Result<Client> {
+    resolve_credentials_with_scopes(
+        options,
+        project,
+        key_path,
+        remote,
+        device_scopes(options.action.as_ref()),
+    )
+}
+
+fn resolve_credentials_with_scopes(
+    options: &Options,
+    project: Uuid,
+    key_path: Option<&Path>,
+    remote: Remote,
+    scopes: Vec<String>,
+) -> anyhow::Result<Client> {
     let loopback = options.allow_loopback_http;
     if let Some(path) = key_path {
-        let scopes = device_scopes(&options.action);
         let key = crate::signing::SharedSigner::load(path)?;
         return Client::with_credential(
             remote,
@@ -394,7 +409,7 @@ pub async fn run_with_options(
         project: resolved_project,
         branch: branch.clone(),
     };
-    if let Action::Release { ref action } = options.action {
+    if let Some(Action::Release { ref action }) = options.action {
         let mut client =
             resolve_credentials(&options, resolved_project, resolved_key.as_deref(), remote)?;
         if let Some(key) = options.accept_authority_break.clone() {
@@ -406,7 +421,7 @@ pub async fn run_with_options(
         return Ok(());
     }
     let repo_path = discovered_repo.ok_or_else(|| {
-        anyhow!("no repository found in current or parent directories (run 'dynodoc repo init' or pass --repo)")
+        anyhow!("no repository found in current or parent directories (run 'dynodoc init' or pass --repo)")
     })?;
     let journal_path = options
         .journal
@@ -417,22 +432,37 @@ pub async fn run_with_options(
     let repo = LocalRepository::open(&repo_path, resolved_project).await?;
     let journal = ReceiptJournal::open(&journal_path).await?;
     let result: anyhow::Result<SyncOutput> = async {
-        if matches!(options.action, Action::Tracking) {
+        if matches!(options.action, Some(Action::Tracking)) {
             return Ok(SyncOutput::Json(serde_json::to_value(
                 journal.pin(&scope).await?,
             )?));
         }
+        let transparency_policy = options.transparency_policy.clone();
+        let require_level = options.require_level;
+        let Some(action) = options.action.clone() else {
+            return everyday_sync(
+                &options,
+                &repo,
+                &journal,
+                &scope,
+                resolved_project,
+                resolved_key.as_deref(),
+                remote,
+                transparency_policy.as_deref(),
+                require_level,
+                json_output,
+            )
+            .await;
+        };
         let mut client =
             resolve_credentials(&options, resolved_project, resolved_key.as_deref(), remote)?;
         if let Some(key) = options.accept_authority_break.clone() {
             client = client.accepting_break(key)?;
         }
-        if !matches!(options.action, Action::AuthorityProof { .. }) {
+        if !matches!(action, Action::AuthorityProof { .. }) {
             client.authority().await?;
         }
-        let transparency_policy = options.transparency_policy.clone();
-        let require_level = options.require_level;
-        match options.action {
+        match action {
             Action::Compare { from, to, path } => {
                 if let Some(path) = path {
                     let report = compare_file(&client, &from, &to, &path).await?;
@@ -532,43 +562,7 @@ pub async fn run_with_options(
                         let target_ref = target.as_deref().unwrap_or(&scope.branch);
                         let candidate_addr =
                             crate::repository::resolve_commit_ref(&repo, target_ref).await?;
-                        let computed =
-                            plan(&repo, &client, &journal, &scope, candidate_addr, true).await?;
-                        use std::io::{BufRead, IsTerminal, Write};
-                        if !std::io::stdin().is_terminal() {
-                            anyhow::bail!(
-                                "--plan is required when stdin is not a terminal; generate and push a plan with:\n  dynodoc sync plan {target_ref} --out plan.json\n  dynodoc sync push --plan plan.json"
-                            );
-                        }
-                        eprintln!(
-                            "Ready to publish {} commit(s) to branch '{}' (candidate {}):",
-                            computed.publish.len(),
-                            scope.branch,
-                            computed.candidate.as_str()
-                        );
-                        for signed in computed.publish.iter().take(10) {
-                            let addr = signed.verify().map(|a| a.as_str().to_string()).unwrap_or_default();
-                            let short = &addr[..addr.len().min(12)];
-                            let summary = signed.commit.message.lines().next().unwrap_or("");
-                            eprintln!("  - {short}  {summary}");
-                        }
-                        if computed.publish.len() > 10 {
-                            eprintln!("  ... and {} more", computed.publish.len() - 10);
-                        }
-                        eprint!(
-                            "Push {} commit(s) to {}? [y/N]: ",
-                            computed.publish.len(),
-                            scope.branch
-                        );
-                        let _ = std::io::stderr().flush();
-                        let mut answer = String::new();
-                        std::io::stdin().lock().read_line(&mut answer)?;
-                        let trimmed = answer.trim();
-                        ensure!(
-                            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"),
-                            "push cancelled by user"
-                        );
-                        computed
+                        plan(&repo, &client, &journal, &scope, candidate_addr, true).await?
                     }
                 };
                 let mut result = push(&repo, &client, &journal, &scope, approved).await?;
@@ -661,6 +655,330 @@ pub async fn run_with_options(
     let output: SyncOutput = result?;
     println!("{output}");
     Ok(())
+}
+
+/// Run one-command everyday sync without writing to stdout (used by the interactive TUI).
+pub(crate) async fn run_everyday_sync_summary(
+    repo_opt: Option<PathBuf>,
+    project_opt: Option<Uuid>,
+    allow_loopback_http: bool,
+) -> anyhow::Result<String> {
+    let options = Options {
+        repo: repo_opt,
+        project: project_opt,
+        remote: None,
+        token_file: None,
+        refresh_token_file: None,
+        key: None,
+        journal: None,
+        branch: None,
+        allow_loopback_http,
+        accept_authority_break: None,
+        transparency_policy: None,
+        require_level: None,
+        action: None,
+    };
+    let cwd = std::env::current_dir().context("reading current working directory")?;
+    let cfg = crate::config::Config::load_for(&cwd)?;
+    let resolved_key = cfg.resolve_key(None);
+    let branch = cfg.branch.clone().unwrap_or_else(|| "main".to_owned());
+    ensure!(
+        engine_core::repository::valid_branch(&branch),
+        "invalid branch"
+    );
+    let remote_path = cfg
+        .remote
+        .clone()
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("no remote configured — sign in (`l`) first"))?;
+    let remote: Remote = serde_json::from_slice(&read(&remote_path, 8192)?)?;
+    let repo_path = options
+        .repo
+        .clone()
+        .or(cfg.repo.clone())
+        .or_else(|| crate::repository::discover_repo().ok().flatten())
+        .ok_or_else(|| anyhow!("no local repository found — initialize one first"))?;
+    let resolved_project = match options.project.or(cfg.project) {
+        Some(p) => p,
+        None => crate::repository::inspect_project(&repo_path).await?,
+    };
+    let journal_path = cfg
+        .journal
+        .unwrap_or_else(|| crate::config::default_journal_for(&repo_path));
+    let scope = Scope {
+        authority: remote.authority,
+        project: resolved_project,
+        branch,
+    };
+    let repo = LocalRepository::open(&repo_path, resolved_project).await?;
+    let journal = ReceiptJournal::open(&journal_path).await?;
+    let res = everyday_sync(
+        &options,
+        &repo,
+        &journal,
+        &scope,
+        resolved_project,
+        resolved_key.as_deref(),
+        remote,
+        None,
+        None,
+        false,
+    )
+    .await;
+    journal.close().await;
+    repo.close().await;
+    let out = res?;
+    Ok(crate::ui::strip_ansi(&out.to_string()))
+}
+
+/// One-command everyday sync (`dynodoc sync`): pulls remote updates if the remote branch exists
+/// and local is behind (or absent), and auto-plans & pushes if local is ahead.
+#[allow(clippy::too_many_arguments)]
+async fn everyday_sync(
+    options: &Options,
+    repo: &LocalRepository,
+    journal: &ReceiptJournal,
+    scope: &Scope,
+    resolved_project: Uuid,
+    resolved_key: Option<&Path>,
+    remote: Remote,
+    transparency_policy: Option<&Path>,
+    require_level: Option<RequiredLevel>,
+    json_output: bool,
+) -> anyhow::Result<SyncOutput> {
+    let mut read_client = resolve_credentials_with_scopes(
+        options,
+        resolved_project,
+        resolved_key,
+        remote.clone(),
+        vec!["history:read".to_owned()],
+    )?;
+    if let Some(key) = options.accept_authority_break.clone() {
+        read_client = read_client.accepting_break(key)?;
+    }
+    read_client.authority().await?;
+
+    let local_head = repo.head(&scope.branch).await?;
+    let remote_receipt = read_client.head(scope).await?;
+    let ui = crate::ui::Ui::stdout();
+
+    match (local_head, remote_receipt) {
+        (None, None) => {
+            if json_output {
+                Ok(SyncOutput::Json(json!({
+                    "branch": scope.branch,
+                    "status": "up_to_date",
+                    "pulled": false,
+                    "pushed": false,
+                    "commits_pushed": 0,
+                    "local_head": null,
+                    "remote_head": null,
+                })))
+            } else {
+                Ok(SyncOutput::Text(format!(
+                    "{}\n  {}",
+                    ui.info(&format!(
+                        "Nothing to sync on branch '{}' yet.",
+                        scope.branch
+                    )),
+                    ui.next_step("dynodoc add <file>")
+                )))
+            }
+        }
+        (None, Some(receipt)) => {
+            proof(&read_client, journal, scope, &receipt).await?;
+            assurance(
+                transparency_policy,
+                require_level,
+                &read_client,
+                journal,
+                scope,
+                &receipt,
+                true,
+            )
+            .await?;
+            let pulled = pull(repo, &read_client, journal, scope, &scope.branch, None).await?;
+            let short = &receipt.receipt.head.commit.as_str()
+                [..receipt.receipt.head.commit.as_str().len().min(12)];
+            if json_output {
+                Ok(SyncOutput::Json(json!({
+                    "branch": scope.branch,
+                    "status": "pulled",
+                    "pulled": true,
+                    "pushed": false,
+                    "commits_pushed": 0,
+                    "local_head": pulled["local_head"],
+                    "remote_head": pulled["remote_head"],
+                })))
+            } else {
+                Ok(SyncOutput::Text(ui.ok(&format!(
+                    "Pulled branch '{}' to {}",
+                    scope.branch,
+                    ui.bold(short)
+                ))))
+            }
+        }
+        (Some(local), None) => {
+            ensure!(
+                journal.pin(scope).await?.is_none(),
+                "remote branch disappeared; tracking is retained"
+            );
+            let mut write_client = resolve_credentials_with_scopes(
+                options,
+                resolved_project,
+                resolved_key,
+                remote,
+                vec!["history:read".to_owned(), "history:write".to_owned()],
+            )?;
+            if let Some(key) = options.accept_authority_break.clone() {
+                write_client = write_client.accepting_break(key)?;
+            }
+            write_client.authority().await?;
+            let computed = plan(
+                repo,
+                &write_client,
+                journal,
+                scope,
+                local.commit.clone(),
+                true,
+            )
+            .await?;
+            let count = computed.publish.len();
+            let pushed = push(repo, &write_client, journal, scope, computed).await?;
+            let short = &local.commit.as_str()[..local.commit.as_str().len().min(12)];
+            if json_output {
+                Ok(SyncOutput::Json(json!({
+                    "branch": scope.branch,
+                    "status": "pushed",
+                    "pulled": false,
+                    "pushed": true,
+                    "commits_pushed": count,
+                    "local_head": local,
+                    "remote_head": pushed["head"],
+                })))
+            } else {
+                Ok(SyncOutput::Text(ui.ok(&format!(
+                    "Pushed {count} commit{} on '{}' -> {}",
+                    if count == 1 { "" } else { "s" },
+                    scope.branch,
+                    ui.bold(short)
+                ))))
+            }
+        }
+        (Some(local), Some(receipt)) => {
+            proof(&read_client, journal, scope, &receipt).await?;
+            assurance(
+                transparency_policy,
+                require_level,
+                &read_client,
+                journal,
+                scope,
+                &receipt,
+                true,
+            )
+            .await?;
+            transfer::fetch(repo, &read_client, &receipt.receipt.head.commit).await?;
+            track(&read_client, journal, scope, receipt.clone()).await?;
+
+            let remote_commit = &receipt.receipt.head.commit;
+            if &local.commit == remote_commit {
+                let short = &local.commit.as_str()[..local.commit.as_str().len().min(12)];
+                if json_output {
+                    return Ok(SyncOutput::Json(json!({
+                        "branch": scope.branch,
+                        "status": "up_to_date",
+                        "pulled": false,
+                        "pushed": false,
+                        "commits_pushed": 0,
+                        "local_head": local,
+                        "remote_head": receipt.receipt.head,
+                    })));
+                }
+                return Ok(SyncOutput::Text(ui.ok(&format!(
+                    "Branch '{}' is already up to date ({})",
+                    scope.branch,
+                    ui.bold(short)
+                ))));
+            }
+
+            let bases = repo.merge_bases(&local.commit, remote_commit).await?;
+            if bases.contains(&local.commit) {
+                let updated = repo
+                    .compare_and_swap(&scope.branch, Some(&local), remote_commit)
+                    .await?;
+                let short = &remote_commit.as_str()[..remote_commit.as_str().len().min(12)];
+                if json_output {
+                    Ok(SyncOutput::Json(json!({
+                        "branch": scope.branch,
+                        "status": "pulled",
+                        "pulled": true,
+                        "pushed": false,
+                        "commits_pushed": 0,
+                        "local_head": updated,
+                        "remote_head": receipt.receipt.head,
+                    })))
+                } else {
+                    Ok(SyncOutput::Text(ui.ok(&format!(
+                        "Pulled updates on '{}' -> {}",
+                        scope.branch,
+                        ui.bold(short)
+                    ))))
+                }
+            } else if bases.contains(remote_commit) {
+                let mut write_client = resolve_credentials_with_scopes(
+                    options,
+                    resolved_project,
+                    resolved_key,
+                    remote,
+                    vec!["history:read".to_owned(), "history:write".to_owned()],
+                )?;
+                if let Some(key) = options.accept_authority_break.clone() {
+                    write_client = write_client.accepting_break(key)?;
+                }
+                write_client.authority().await?;
+                let computed = plan(
+                    repo,
+                    &write_client,
+                    journal,
+                    scope,
+                    local.commit.clone(),
+                    true,
+                )
+                .await?;
+                let count = computed.publish.len();
+                let pushed = push(repo, &write_client, journal, scope, computed).await?;
+                let short = &local.commit.as_str()[..local.commit.as_str().len().min(12)];
+                if json_output {
+                    Ok(SyncOutput::Json(json!({
+                        "branch": scope.branch,
+                        "status": "pushed",
+                        "pulled": false,
+                        "pushed": true,
+                        "commits_pushed": count,
+                        "local_head": local,
+                        "remote_head": pushed["head"],
+                    })))
+                } else {
+                    Ok(SyncOutput::Text(ui.ok(&format!(
+                        "Pushed {count} commit{} on '{}' -> {}",
+                        if count == 1 { "" } else { "s" },
+                        scope.branch,
+                        ui.bold(short)
+                    ))))
+                }
+            } else {
+                let local_hex = local.commit.as_str();
+                let remote_hex = remote_commit.as_str();
+                anyhow::bail!(
+                    "local branch '{}' ({local_hex}) diverged from remote ({remote_hex}); fetched history is retained.\n\
+                     Merge them first, then run `dynodoc sync` again:\n  \
+                     dynodoc merge {local_hex} {remote_hex} --same-file-merge clean --update-branch --branch {} -m \"Merge remote changes\"",
+                    scope.branch,
+                    scope.branch
+                );
+            }
+        }
+    }
 }
 
 /// The transparency level of `receipt` under `--transparency-policy` (`null` without

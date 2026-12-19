@@ -1,26 +1,29 @@
-//! Dynodoc user-facing CLI and MCP server.
+//! Dynodoc user-facing CLI, interactive TUI, and MCP server.
 //!
-//! Everyday version control:
-//! - `init`, `clone`, `add`, `commit`, `status`, `log`, `show`, `diff`, `branch`, `merge`
+//! Everyday version control & interactive TUI:
+//! - `tui` (or bare `dynodoc` on a TTY), `init`, `clone`, `add`, `commit`, `status`, `log`, `show`, `diff`, `branch`, `merge`
 //!
 //! Connecting & syncing:
-//! - `login`, `remote`, `fetch`, `pull`, `push`
+//! - `login`, `sync`, `remote`, `fetch`, `pull`, `push`
 //!
 //! Setup, keys & AI:
-//! - `config`, `device`, `mcp`
+//! - `doctor`, `agent`, `config`, `device`, `mcp`
 //!
 //! Advanced & offline verification:
-//! - `repo`, `sync`, `e2ee`, `verify`, `receipt`, `export-token`
+//! - `repo`, `e2ee`, `verify`, `receipt`, `export-token`
 
 use anyhow::Context as _;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use engine_shared::DocumentId;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod agent;
 mod api;
 mod config;
 mod device;
+mod doctor;
 mod e2ee;
 mod escrow;
 mod export_token;
@@ -38,23 +41,24 @@ mod stage;
 mod sync;
 mod token;
 mod transparency;
+mod tui;
+mod ui;
 
 #[derive(Parser)]
 #[command(
     name = "dynodoc",
     version,
-    about = "Dynodoc document version control CLI",
+    about = "Dynodoc document version control CLI & interactive TUI",
     after_help = "\
 Quickstart:
-  dynodoc login https://app.dynodoc.online
+  dynodoc                          (launch interactive TUI on a terminal)
+  dynodoc login                    (browser sign-in; defaults to https://app.dynodoc.online)
+  dynodoc doctor                   (verify keystore, keys, server, repo & AI agents)
   dynodoc init
-  dynodoc add report.docx notes.md
+  dynodoc add report.docx notes.md sheet.xlsx
   dynodoc commit -m \"Initial draft\"
-  dynodoc log
-  dynodoc status
-  dynodoc clone https://app.dynodoc.online <project-uuid>
-  dynodoc login --agent https://app.dynodoc.online   (an AI agent's own key)
-  dynodoc mcp setup claude-code --project <project-uuid>"
+  dynodoc sync                     (pull + push current branch)
+  dynodoc agent connect all        (connect Claude Code, Cursor, Codex, VS Code, Windsurf, Antigravity)"
 )]
 struct Cli {
     /// Local SQLite repository path (defaults to discovering .dynodoc/repo.sqlite, config, or DYNODOC_REPO).
@@ -84,11 +88,31 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch the built-in interactive terminal UI (also launched by bare `dynodoc` on a TTY).
+    Tui {
+        /// Synthetic local tests only. HTTPS is required for non-loopback addresses.
+        #[arg(long)]
+        allow_loopback_http: bool,
+    },
+    /// Run a one-command health check across CLI, keystore, keys, server, repo, and AI agents.
+    Doctor {
+        /// Synthetic local tests only. HTTPS is required for non-loopback addresses.
+        #[arg(long)]
+        allow_loopback_http: bool,
+        /// Skip network probes to `/healthz` and `/capabilities`.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Detect, connect, and disconnect local AI agent MCP configs (`list`, `connect`, `disconnect`).
+    Agent {
+        #[command(subcommand)]
+        action: agent::AgentAction,
+    },
     /// Initialize or verify the local repository (`.dynodoc/repo.sqlite`).
     Init,
     /// Initialize a local workspace folder connected to a server and project UUID.
@@ -103,13 +127,13 @@ enum Command {
         #[arg(long, env = "DYNODOC_BRANCH")]
         branch: Option<String>,
         /// Print the verification URL instead of opening the browser automatically.
-        #[arg(long)]
+        #[arg(long = "no-open", visible_alias = "no-browser")]
         no_browser: bool,
         /// Synthetic local tests only. HTTPS is required for non-loopback addresses.
         #[arg(long)]
         allow_loopback_http: bool,
     },
-    /// Stage document files (`.docx`, `.md`, `.txt`, `.tex`, `.csv`, state `.json`) for commit.
+    /// Stage document files (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.rtf`, `.html`, `.csv`, `.tsv`, `.md`, `.txt`, `.json`) for commit.
     Add {
         /// File paths to stage (omit to list currently staged files).
         paths: Vec<PathBuf>,
@@ -274,12 +298,12 @@ enum Command {
         #[arg(long, requires = "expected")]
         expected_generation: Option<i64>,
     },
-    /// Publish local commits to the remote server (or preview with `--dry-run`).
+    /// Publish local commits to the remote server (auto-plans unless `--plan` or `--dry-run` is given).
     Push {
         /// Target commit address or branch name.
         #[arg(conflicts_with = "plan")]
         target: Option<String>,
-        /// Reviewed plan file from `sync plan`. Required when non-interactive (unless `--dry-run`).
+        /// Reviewed plan file from `sync plan` (optional; auto-plans directly when omitted).
         #[arg(long)]
         plan: Option<PathBuf>,
         /// Preview what would be published without modifying the remote server.
@@ -316,7 +340,7 @@ enum Command {
         #[command(subcommand)]
         action: repository::Action,
     },
-    /// Advanced selected-history sync (`plan`, `tracking`, `log`, `compare`, `export-file`, `horizons`, `monitor`, `authority-proof`, `release`).
+    /// Everyday one-command sync (`pull` + auto-plan & `push`), or advanced sync subcommands (`plan`, `tracking`, `log`, `compare`, `export-file`, `horizons`, `monitor`, `authority-proof`, `release`).
     Sync(sync::Options),
     /// Encrypted projects (pre-release, not independently reviewed): keys, members, epochs, escrow, sealed files and delegation.
     E2ee(e2ee::Options),
@@ -472,7 +496,33 @@ async fn run() -> anyhow::Result<()> {
     let global_repo = cli.repo;
     let global_project = cli.project;
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        if !json_output && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return tui::run(global_repo, global_project, false).await;
+        }
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    };
+
+    match command {
+        Command::Tui {
+            allow_loopback_http,
+        } => tui::run(global_repo, global_project, allow_loopback_http).await,
+        Command::Doctor {
+            allow_loopback_http,
+            offline,
+        } => {
+            doctor::run(
+                global_repo,
+                global_project,
+                allow_loopback_http,
+                offline,
+                json_output,
+            )
+            .await
+        }
+        Command::Agent { action } => agent::run(action, json_output),
         Command::Init => {
             repository::run_repo_with_options(
                 global_repo,
@@ -671,7 +721,7 @@ async fn run() -> anyhow::Result<()> {
                     accept_authority_break: None,
                     transparency_policy: None,
                     require_level: None,
-                    action: sync::Action::Fetch,
+                    action: Some(sync::Action::Fetch),
                 },
                 quiet_output,
                 json_output,
@@ -702,11 +752,11 @@ async fn run() -> anyhow::Result<()> {
                     accept_authority_break: None,
                     transparency_policy: None,
                     require_level: None,
-                    action: sync::Action::Pull {
+                    action: Some(sync::Action::Pull {
                         local_branch,
                         expected,
                         expected_generation,
-                    },
+                    }),
                 },
                 quiet_output,
                 json_output,
@@ -750,11 +800,11 @@ async fn run() -> anyhow::Result<()> {
                         accept_authority_break: None,
                         transparency_policy: None,
                         require_level: None,
-                        action: sync::Action::Plan {
+                        action: Some(sync::Action::Plan {
                             candidate,
                             out: plan_path.clone(),
                             publish_only: false,
-                        },
+                        }),
                     },
                     quiet_output,
                     json_output,
@@ -779,7 +829,7 @@ async fn run() -> anyhow::Result<()> {
                         accept_authority_break: None,
                         transparency_policy: None,
                         require_level: None,
-                        action: sync::Action::Push { plan, target },
+                        action: Some(sync::Action::Push { plan, target }),
                     },
                     quiet_output,
                     json_output,

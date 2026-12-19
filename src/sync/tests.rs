@@ -609,8 +609,9 @@ fn device_scopes_are_the_least_the_action_needs_and_never_include_review() {
             "key.der",
         ];
         args.extend(action);
-        device_scopes(&Cli::try_parse_from(args).unwrap().options.action)
+        device_scopes(Cli::try_parse_from(args).unwrap().options.action.as_ref())
     };
+    assert_eq!(scopes(&[]), ["history:read", "history:write"]);
     assert_eq!(scopes(&["fetch"]), ["history:read"]);
     assert_eq!(scopes(&["pull", "main"]), ["history:read"]);
     assert_eq!(scopes(&["plan", "ab", "--out", "p.json"]), ["history:read"]);
@@ -1345,14 +1346,14 @@ async fn remote_history_log_cli_options_execution_and_local_state_untouched() {
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Log {
+        action: Some(Action::Log {
             head: Some(a0.clone()),
             limit: None,
             cursor: None,
             all: false,
             verify: false,
             expect_tip: None,
-        },
+        }),
     };
     run_json(options_json).await.unwrap();
 
@@ -1369,14 +1370,14 @@ async fn remote_history_log_cli_options_execution_and_local_state_untouched() {
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Log {
+        action: Some(Action::Log {
             head: Some(a0.clone()),
             limit: None,
             cursor: None,
             all: false,
             verify: false,
             expect_tip: None,
-        },
+        }),
     };
     run(options_text).await.unwrap();
 
@@ -2281,14 +2282,14 @@ async fn verify_remote_history_cli_options_execution_and_local_state_untouched()
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Log {
+        action: Some(Action::Log {
             head: None,
             limit: None,
             cursor: None,
             all: false,
             verify: true,
             expect_tip: Some(served_a0.clone()),
-        },
+        }),
     };
     run_json(options_json).await.unwrap();
 
@@ -2305,14 +2306,14 @@ async fn verify_remote_history_cli_options_execution_and_local_state_untouched()
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Log {
+        action: Some(Action::Log {
             head: Some(served_a0.clone()),
             limit: None,
             cursor: None,
             all: false,
             verify: true,
             expect_tip: Some(served_a0.clone()),
-        },
+        }),
     };
     run(options_text).await.unwrap();
 
@@ -2805,11 +2806,11 @@ async fn remote_compare_cli_options_execution() {
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Compare {
+        action: Some(Action::Compare {
             from: from.clone(),
             to: to.clone(),
             path: None,
-        },
+        }),
     };
     run_json(options_json).await.unwrap();
 
@@ -2827,11 +2828,11 @@ async fn remote_compare_cli_options_execution() {
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Compare {
+        action: Some(Action::Compare {
             from: from.clone(),
             to: to.clone(),
             path: None,
-        },
+        }),
     };
     run(options_text).await.unwrap();
 
@@ -3554,11 +3555,11 @@ async fn remote_file_compare_cli_options_execution() {
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Compare {
+        action: Some(Action::Compare {
             from: from.clone(),
             to: to.clone(),
             path: Some("doc.txt".into()),
-        },
+        }),
     };
     run_json(options_json).await.unwrap();
 
@@ -3576,11 +3577,11 @@ async fn remote_file_compare_cli_options_execution() {
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::Compare {
+        action: Some(Action::Compare {
             from: from.clone(),
             to: to.clone(),
             path: Some("doc.txt".into()),
-        },
+        }),
     };
     run(options_text).await.unwrap();
 
@@ -3709,11 +3710,11 @@ async fn export_file_equivalence_with_local_export_and_leaves_local_repo_unmodif
         accept_authority_break: None,
         transparency_policy: None,
         require_level: None,
-        action: Action::ExportFile {
+        action: Some(Action::ExportFile {
             commit: commit_addr.as_str().to_string(),
             path: "Report.docx".into(),
             out: cli_out.clone(),
-        },
+        }),
     };
 
     run(opts).await.unwrap();
@@ -4074,4 +4075,241 @@ async fn export_file_expired_access_and_oversized_graph_fail() {
     let _ = server_large.await;
     r1.close().await;
     remove(p1).await;
+}
+
+#[tokio::test]
+async fn everyday_sync_and_planless_push_auto_plan_and_publish() {
+    use axum::routing::post;
+    use tokio::sync::Mutex;
+
+    #[derive(Default)]
+    struct Store {
+        published: HashMap<String, SignedCommit>,
+        head: Option<SignedReceipt>,
+        receipts: Vec<SignedReceipt>,
+    }
+
+    let project = Uuid::new_v4();
+    let authority = Uuid::new_v4();
+    let scope = Scope {
+        project,
+        authority,
+        branch: "main".into(),
+    };
+    let (repo_path, repo) = repo(project).await;
+    let (pin_path, journal) = journal().await;
+    let doc = Uuid::new_v4();
+    let c1 = commit(&repo, doc, &key(7), vec![], "first draft").await;
+    let a1 = c1.verify().unwrap();
+    repo.compare_and_swap("main", None, &a1).await.unwrap();
+
+    let store = Arc::new(Mutex::new(Store::default()));
+    let s_refs_get = store.clone();
+    let s_refs_post = store.clone();
+    let s_receipts = store.clone();
+    let s_commit_get = store.clone();
+    let s_stage = store.clone();
+    let s_pub = store.clone();
+    let scope_post = scope.clone();
+
+    let router = Router::new()
+        .route(
+            "/projects/{id}/history/authority",
+            get(move || async move { Json(epoch_one(authority)) }),
+        )
+        .route(
+            "/projects/{id}/history/receipts",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let st = s_receipts.clone();
+                async move {
+                    let after: i64 = q
+                        .get("after_generation")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let guard = st.lock().await;
+                    let items: Vec<SignedReceipt> = guard
+                        .receipts
+                        .iter()
+                        .filter(|r| r.receipt.head.generation > after)
+                        .cloned()
+                        .collect();
+                    Json(json!({ "items": items }))
+                }
+            }),
+        )
+        .route(
+            "/projects/{id}/history/refs",
+            get(move || {
+                let st = s_refs_get.clone();
+                async move {
+                    let guard = st.lock().await;
+                    match &guard.head {
+                        Some(r) => Json(json!({
+                            "items": [{"branch": "main", "head": r.receipt.head}],
+                            "receipts": [r],
+                        })),
+                        None => Json(json!({ "items": [], "receipts": [] })),
+                    }
+                }
+            })
+            .post(move |Json(body): Json<Value>| {
+                let st = s_refs_post.clone();
+                let sc = scope_post.clone();
+                async move {
+                    let candidate =
+                        Address::try_from(body["candidate"].as_str().unwrap().to_owned()).unwrap();
+                    let mut guard = st.lock().await;
+                    let (gen_num, prev) = match &guard.head {
+                        Some(r) => (r.receipt.head.generation + 1, Some(r.verify().unwrap())),
+                        None => (1, None),
+                    };
+                    let rec = receipt(sc, gen_num, prev, candidate);
+                    guard.head = Some(rec.clone());
+                    guard.receipts.push(rec.clone());
+                    Json(json!({ "signed_receipt": rec }))
+                }
+            }),
+        )
+        .route(
+            "/projects/{id}/history/commits/{address}",
+            get(
+                move |axum::extract::Path((_id, addr)): axum::extract::Path<(String, String)>| {
+                    let st = s_commit_get.clone();
+                    async move {
+                        let guard = st.lock().await;
+                        match guard.published.get(&addr) {
+                            Some(c) => Json(json!(c)).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/projects/{id}/staging/objects/missing",
+            post(|| async { Json(json!({ "missing": [] })) }),
+        )
+        .route(
+            "/projects/{id}/staging/objects",
+            post(|| async { Json(json!({ "accepted": 1 })) }),
+        )
+        .route(
+            "/projects/{id}/staging/commits",
+            post(move |Json(signed): Json<SignedCommit>| {
+                let st = s_stage.clone();
+                async move {
+                    let addr = signed.verify().unwrap().as_str().to_owned();
+                    st.lock().await.published.insert(addr, signed);
+                    Json(json!({ "staged": true }))
+                }
+            }),
+        )
+        .route(
+            "/projects/{id}/history/commits",
+            post(move |Json(_body): Json<Value>| {
+                let _ = s_pub.clone();
+                async move { Json(json!({ "published": true })) }
+            }),
+        );
+
+    let (url, server) = serve(router).await;
+    let rem = remote(url.clone(), authority);
+    let remote_file = std::env::temp_dir().join(format!("dynodoc-rem-{}.json", Uuid::new_v4()));
+    std::fs::write(&remote_file, serde_json::to_vec(&rem).unwrap()).unwrap();
+    let token_file = std::env::temp_dir().join(format!("dynodoc-tok-{}.txt", Uuid::new_v4()));
+    std::fs::write(&token_file, "synthetic").unwrap();
+
+    // 1. One-command everyday sync (`action: None`) pushes local commit when remote branch is absent.
+    let opts = Options {
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
+        token_file: Some(token_file.clone()),
+        refresh_token_file: None,
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
+        allow_loopback_http: true,
+        accept_authority_break: None,
+        transparency_policy: None,
+        require_level: None,
+        action: None,
+    };
+    let out = everyday_sync(
+        &opts,
+        &repo,
+        &journal,
+        &scope,
+        project,
+        None,
+        rem.clone(),
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let val: Value = serde_json::from_str(&out.to_string()).unwrap();
+    assert_eq!(val["status"], "pushed");
+    assert_eq!(val["commits_pushed"], 1);
+
+    // 2. Running everyday sync again reports up_to_date.
+    let out2 = everyday_sync(
+        &opts,
+        &repo,
+        &journal,
+        &scope,
+        project,
+        None,
+        rem.clone(),
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let val2: Value = serde_json::from_str(&out2.to_string()).unwrap();
+    assert_eq!(val2["status"], "up_to_date");
+
+    // 3. Planless `Action::Push { plan: None, target: Some("main") }` auto-plans and pushes c2!
+    let c2 = commit(&repo, doc, &key(7), vec![a1.clone()], "second draft").await;
+    let a2 = c2.verify().unwrap();
+    let cur_head = repo.head("main").await.unwrap();
+    repo.compare_and_swap("main", cur_head.as_ref(), &a2)
+        .await
+        .unwrap();
+    repo.close().await;
+    journal.close().await;
+
+    run_json(Options {
+        repo: Some(repo_path.clone()),
+        project: Some(project),
+        remote: Some(remote_file.clone()),
+        token_file: Some(token_file.clone()),
+        refresh_token_file: None,
+        key: None,
+        journal: Some(pin_path.clone()),
+        branch: Some("main".into()),
+        allow_loopback_http: true,
+        accept_authority_break: None,
+        transparency_policy: None,
+        require_level: None,
+        action: Some(Action::Push {
+            plan: None,
+            target: Some("main".into()),
+        }),
+    })
+    .await
+    .unwrap();
+
+    let final_head = store.lock().await.head.clone().unwrap();
+    assert_eq!(final_head.receipt.head.commit, a2);
+    assert_eq!(final_head.receipt.head.generation, 2);
+
+    server.abort();
+    let _ = server.await;
+    remove(repo_path).await;
+    remove(pin_path).await;
+    let _ = std::fs::remove_file(remote_file);
+    let _ = std::fs::remove_file(token_file);
 }
