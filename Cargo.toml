@@ -13,10 +13,10 @@ name = "dynodoc"
 path = "src/main.rs"
 
 [dependencies]
-engine-shared = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.3.0" }
-engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.3.0" }
-engine-agent = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.3.0" }
-engine-mcp = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.3.0" }
+engine-shared = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
+engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
+engine-agent = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
+engine-mcp = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
 
 anyhow = "1"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
@@ -60,12 +60,3 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-# Local development patch against the sibling `dynodoc-engine` `feat/zk-closed-loop-e2ee`
-# checkout. Coordinator: switch these four entries (or update the [dependencies] tag/branch)
-# to the pushed `dynodoc-engine` branch ref before opening the PR.
-[patch."https://github.com/Vernesystems/dynodoc-engine"]
-engine-shared = { path = "../dynodoc-engine/crates/engine-shared" }
-engine-core = { path = "../dynodoc-engine/crates/engine-core" }
-engine-agent = { path = "../dynodoc-engine/crates/engine-agent" }
-engine-mcp = { path = "../dynodoc-engine/crates/engine-mcp" }

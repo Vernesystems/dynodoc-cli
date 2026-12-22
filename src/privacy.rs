@@ -81,7 +81,8 @@ pub(crate) fn load_or_init_privacy_key(
         return Ok((key, parsed.epoch.max(1), parsed.membership_head));
     }
     let root = Key::random().map_err(|e| anyhow!("{e}"))?;
-    let head = hex::encode(ring::digest::digest(&ring::digest::SHA256, project.as_bytes()).as_ref());
+    let head =
+        hex::encode(ring::digest::digest(&ring::digest::SHA256, project.as_bytes()).as_ref());
     save_privacy_key(repo_path, project, 1, &head, &root, "hpke_v1")?;
     Ok((root, 1, head))
 }
@@ -198,18 +199,10 @@ pub(crate) async fn build_and_store_zk_delta_commit(
             None => (DocumentState::default(), rel_path.clone()),
         };
 
-        let doc_delta =
-            delta::diff(ledger_key.as_bytes(), &base_state, &edited_state).map_err(|e| anyhow!("{e}"))?;
+        let doc_delta = delta::diff(ledger_key.as_bytes(), &base_state, &edited_state)
+            .map_err(|e| anyhow!("{e}"))?;
         let (delta_addr, delta_bytes) = delta::seal_delta(
-            &doc_key,
-            key_id,
-            &cid_key,
-            project,
-            doc_uuid,
-            epoch,
-            1,
-            &doc_delta,
-            seal_opts,
+            &doc_key, key_id, &cid_key, project, doc_uuid, epoch, 1, &doc_delta, seal_opts,
         )
         .map_err(|e| anyhow!("{e}"))?;
 
@@ -236,7 +229,8 @@ pub(crate) async fn build_and_store_zk_delta_commit(
         path_map.insert(doc_key_str, json!(rel_path));
 
         // Collect all plaintext objects of the new state so they remain strictly local-only.
-        let (new_local_addr, new_local_addrs) = write_local_only_state(repo, doc, &edited_state).await?;
+        let (new_local_addr, new_local_addrs) =
+            write_local_only_state(repo, doc, &edited_state).await?;
         updated_pins.push((
             doc,
             pin_path,
@@ -331,11 +325,10 @@ pub(crate) async fn apply_zk_delta_commit_to_base(
 ) -> anyhow::Result<(DocumentState, DocumentDelta)> {
     let signed = repo.commit(commit_addr).await?;
     signed.verify()?;
-    let zk = signed
-        .commit
-        .zk_delta
-        .as_ref()
-        .ok_or_else(|| anyhow!("this version is not a protected local-originals-only update"))?;
+    let zk =
+        signed.commit.zk_delta.as_ref().ok_or_else(|| {
+            anyhow!("this version is not a protected local-originals-only update")
+        })?;
     let doc_key_str = document.0.to_string();
     let entry = zk
         .files
@@ -347,8 +340,8 @@ pub(crate) async fn apply_zk_delta_commit_to_base(
             address: entry.delta_object.clone(),
         })
         .await?;
-    let doc_key = keys::doc_key(root_key, signed.commit.project, document.0)
-        .map_err(|e| anyhow!("{e}"))?;
+    let doc_key =
+        keys::doc_key(root_key, signed.commit.project, document.0).map_err(|e| anyhow!("{e}"))?;
     let cid_key = keys::cid_key(root_key).map_err(|e| anyhow!("{e}"))?;
     let ledger_key = keys::ledger_block_key(&doc_key).map_err(|e| anyhow!("{e}"))?;
     let key_id = keys::key_id(zk.epoch, root_key);
@@ -402,7 +395,9 @@ pub(crate) async fn link_file_quiet(
         Some(id) => id,
         None => existing_pins
             .iter()
-            .find(|p| Path::new(&p.local_path) == abs_path || p.local_path == file.to_string_lossy())
+            .find(|p| {
+                Path::new(&p.local_path) == abs_path || p.local_path == file.to_string_lossy()
+            })
             .map(|p| p.document.0)
             .unwrap_or_else(Uuid::new_v4),
     };
@@ -470,9 +465,14 @@ pub async fn run_link(
     details: bool,
     json_output: bool,
 ) -> anyhow::Result<()> {
-    let (pin, msg) =
-        link_file_quiet(repo_opt, project_opt, file.clone(), document_opt, expect_root_opt)
-            .await?;
+    let (pin, msg) = link_file_quiet(
+        repo_opt,
+        project_opt,
+        file.clone(),
+        document_opt,
+        expect_root_opt,
+    )
+    .await?;
     if json_output {
         println!(
             "{}",
@@ -490,10 +490,7 @@ pub async fn run_link(
         println!("{}", ui.ok(&msg));
         println!(
             "  {}",
-            ui.dim(&format!(
-                "Kept on this computer only: {}",
-                file.display()
-            ))
+            ui.dim(&format!("Kept on this computer only: {}", file.display()))
         );
         if details {
             println!(
@@ -504,7 +501,10 @@ pub async fn run_link(
                 ))
             );
         }
-        println!("  {}", ui.next_step("dynodoc add <file> && dynodoc commit -m \"Update\" && dynodoc sync"));
+        println!(
+            "  {}",
+            ui.next_step("dynodoc add <file> && dynodoc commit -m \"Update\" && dynodoc sync")
+        );
     }
     Ok(())
 }
@@ -602,8 +602,9 @@ pub(crate) fn open_private_copy_bytes(
     subject: &[u8; 32],
     sealed: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    let plain = relay::open_answer(requester, document, kind, subject, sealed)
-        .map_err(|_| anyhow!("Could not open this private copy — it may be expired or meant for another device."))?;
+    let plain = relay::open_answer(requester, document, kind, subject, sealed).map_err(|_| {
+        anyhow!("Could not open this private copy — it may be expired or meant for another device.")
+    })?;
     let actual = ring::digest::digest(&ring::digest::SHA256, &plain);
     ensure!(
         actual.as_ref() == subject,
@@ -625,8 +626,8 @@ pub async fn run_share_copy(action: ShareCopyAction, json_output: bool) -> anyho
             token_file,
             allow_loopback_http,
         } => {
-            let payload = std::fs::read(&file)
-                .with_context(|| format!("reading {}", file.display()))?;
+            let payload =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
             if let (Some(recipient_b64), Some(out_path)) = (to_key, out) {
                 let pk_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(recipient_b64.trim())
@@ -663,20 +664,16 @@ pub async fn run_share_copy(action: ShareCopyAction, json_output: bool) -> anyho
                             out_path.display()
                         ))
                     );
-                    println!(
-                        "  {}",
-                        ui.dim("Only your teammate's device can open it.")
-                    );
+                    println!("  {}", ui.dim("Only your teammate's device can open it."));
                 }
                 return Ok(());
             }
 
             let cwd = std::env::current_dir()?;
             let cfg = crate::config::Config::load_for(&cwd)?;
-            let remote_raw = remote
-                .as_deref()
-                .or(cfg.remote.as_deref())
-                .ok_or_else(|| anyhow!("connect a server first (`dynodoc login <URL>`) or pass --remote"))?;
+            let remote_raw = remote.as_deref().or(cfg.remote.as_deref()).ok_or_else(|| {
+                anyhow!("connect a server first (`dynodoc login <URL>`) or pass --remote")
+            })?;
             let base = crate::config::resolve_remote_url(remote_raw, allow_loopback_http)?;
             let token_path = token_file.ok_or_else(|| {
                 anyhow!("pass --token-file FILE (or use `--to-key <KEY> --out <FILE>` for offline sharing)")
@@ -705,10 +702,12 @@ pub async fn run_share_copy(action: ShareCopyAction, json_output: bool) -> anyho
                 Some(rid) => items
                     .iter()
                     .find(|x| x["id"].as_str() == Some(&rid.to_string()))
-                    .ok_or_else(|| anyhow!("That teammate request was not found or already expired."))?,
-                None => items
-                    .first()
-                    .ok_or_else(|| anyhow!("No teammate is currently waiting for a private copy."))?,
+                    .ok_or_else(|| {
+                        anyhow!("That teammate request was not found or already expired.")
+                    })?,
+                None => items.first().ok_or_else(|| {
+                    anyhow!("No teammate is currently waiting for a private copy.")
+                })?,
             };
             let req_id = chosen["id"]
                 .as_str()
@@ -768,14 +767,13 @@ pub async fn run_share_copy(action: ShareCopyAction, json_output: bool) -> anyho
             allow_loopback_http,
         } => {
             if let (Some(pkg_path), Some(rk_path)) = (package, receive_key) {
-                let pkg: OfflineSharePackage =
-                    serde_json::from_slice(&std::fs::read(&pkg_path)?)?;
+                let pkg: OfflineSharePackage = serde_json::from_slice(&std::fs::read(&pkg_path)?)?;
                 ensure!(pkg.document == document, "package belongs to another file");
-                let secret_hex =
-                    String::from_utf8(crate::signing::read_key_file(&rk_path)?)?;
+                let secret_hex = String::from_utf8(crate::signing::read_key_file(&rk_path)?)?;
                 let secret = hex::decode(secret_hex.trim()).context("invalid receive key")?;
-                let key = DeviceKey::from_secret(&Key::from_slice(&secret).map_err(|e| anyhow!("{e}"))?)
-                    .map_err(|e| anyhow!("{e}"))?;
+                let key =
+                    DeviceKey::from_secret(&Key::from_slice(&secret).map_err(|e| anyhow!("{e}"))?)
+                        .map_err(|e| anyhow!("{e}"))?;
                 let subject: [u8; 32] = hex::decode(&pkg.subject_hex)?
                     .try_into()
                     .map_err(|_| anyhow!("invalid package hash"))?;
@@ -794,7 +792,10 @@ pub async fn run_share_copy(action: ShareCopyAction, json_output: bool) -> anyho
                 } else {
                     println!(
                         "{}",
-                        ui.ok(&format!("Private copy saved to {} and verified.", out.display()))
+                        ui.ok(&format!(
+                            "Private copy saved to {} and verified.",
+                            out.display()
+                        ))
                     );
                 }
                 return Ok(());
@@ -802,10 +803,9 @@ pub async fn run_share_copy(action: ShareCopyAction, json_output: bool) -> anyho
 
             let cwd = std::env::current_dir()?;
             let cfg = crate::config::Config::load_for(&cwd)?;
-            let remote_raw = remote
-                .as_deref()
-                .or(cfg.remote.as_deref())
-                .ok_or_else(|| anyhow!("connect a server first (`dynodoc login <URL>`) or pass --remote"))?;
+            let remote_raw = remote.as_deref().or(cfg.remote.as_deref()).ok_or_else(|| {
+                anyhow!("connect a server first (`dynodoc login <URL>`) or pass --remote")
+            })?;
             let base = crate::config::resolve_remote_url(remote_raw, allow_loopback_http)?;
             let token_path = token_file.ok_or_else(|| {
                 anyhow!("pass --token-file FILE (or `--package <FILE> --receive-key <FILE>` for offline sharing)")
@@ -822,8 +822,8 @@ pub async fn run_share_copy(action: ShareCopyAction, json_output: bool) -> anyho
 
             let ephemeral = DeviceKey::generate().map_err(|e| anyhow!("{e}"))?;
             let ephemeral_pub = hex::decode(ephemeral.public_hex())?;
-            let recipient_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(ephemeral_pub);
+            let recipient_b64 =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ephemeral_pub);
             let http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(60))
@@ -963,10 +963,10 @@ pub(crate) fn verify_review_items(
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("review item missing branch"))?
                     .to_owned();
-                let expected_generation = item
-                    .get("expected_generation")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| anyhow!("review item missing expected_generation"))?;
+                let expected_generation =
+                    item.get("expected_generation")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| anyhow!("review item missing expected_generation"))?;
                 let expected_commit = item
                     .get("expected_commit")
                     .and_then(Value::as_str)
@@ -996,9 +996,7 @@ pub(crate) fn verify_review_items(
                     signature: signature.to_owned(),
                 };
                 signed.verify().map_err(|_| {
-                    anyhow!(
-                        "approval signature could not be verified — possible server tampering"
-                    )
+                    anyhow!("approval signature could not be verified — possible server tampering")
                 })?;
                 let reviewer_label = item
                     .get("reviewer_name")
@@ -1254,9 +1252,9 @@ pub(crate) async fn approve_commit_quiet(
 ) -> anyhow::Result<String> {
     let cwd = std::env::current_dir()?;
     let cfg = crate::config::Config::load_for(&cwd)?;
-    let key_path = cfg.resolve_key(None).ok_or_else(|| {
-        anyhow!("no signing key configured — sign in (`l`) first")
-    })?;
+    let key_path = cfg
+        .resolve_key(None)
+        .ok_or_else(|| anyhow!("no signing key configured — sign in (`l`) first"))?;
     let signer = crate::signing::load_signer(&key_path)?;
     let repo_path = repo_opt
         .or(cfg.repo.clone())
@@ -1336,6 +1334,7 @@ pub(crate) async fn approve_commit_quiet(
     Ok("Verified approval signed locally.".to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_verify_reviews(
     file: Option<PathBuf>,
     project: Uuid,
@@ -1431,12 +1430,13 @@ pub async fn run_verify_reviews(
     } else {
         let ui = Ui::stdout();
         if verified.is_empty() {
-            println!("{}", ui.info("No signed approvals recorded for this version yet."));
+            println!(
+                "{}",
+                ui.info("No signed approvals recorded for this version yet.")
+            );
         } else {
             for (sr, who) in &verified {
-                let name = who
-                    .as_deref()
-                    .unwrap_or(&sr.review.reviewer_key[..12]);
+                let name = who.as_deref().unwrap_or(&sr.review.reviewer_key[..12]);
                 let verb = if sr.review.decision == "approve" {
                     "Verified approval"
                 } else {
@@ -1603,7 +1603,10 @@ fn load_stored_mls_group(
         "This device hasn't joined team private access yet — run `dynodoc privacy team init` or `dynodoc privacy team sync-keys` first."
     })?;
     let saved: StoredMlsState = serde_json::from_slice(&raw)?;
-    ensure!(saved.project == project, "stored team key belongs to another project");
+    ensure!(
+        saved.project == project,
+        "stored team key belongs to another project"
+    );
     let init_priv = DeviceKey::from_secret(
         &Key::from_slice(&hex::decode(&saved.init_secret_hex)?).map_err(|e| anyhow!("{e}"))?,
     )
@@ -1617,9 +1620,8 @@ fn load_stored_mls_group(
         init_private: init_priv,
         leaf_private: leaf_priv,
     };
-    let mut group =
-        MlsGroup::from_welcome(&saved.welcome, &bundle, &saved.expected_sender_key)
-            .map_err(|e| anyhow!("could not open saved team access state: {e}"))?;
+    let mut group = MlsGroup::from_welcome(&saved.welcome, &bundle, &saved.expected_sender_key)
+        .map_err(|e| anyhow!("could not open saved team access state: {e}"))?;
     for c in commits {
         if c.epoch > group.epoch {
             group
@@ -1731,7 +1733,11 @@ pub async fn run_privacy(
                 println!(
                     "  Linked original files: {} · Hardware security key: {}",
                     pins.len(),
-                    if hw_key { "configured" } else { "not configured (using device key)" }
+                    if hw_key {
+                        "configured"
+                    } else {
+                        "not configured (using device key)"
+                    }
                 );
                 if !allow_comp {
                     println!(
@@ -1821,7 +1827,10 @@ pub async fn run_privacy(
                 );
                 println!("  {}", ui.next_step("dynodoc link <file>"));
             } else {
-                println!("{}", ui.ok("Keep original files on this computer only: OFF"));
+                println!(
+                    "{}",
+                    ui.ok("Keep original files on this computer only: OFF")
+                );
             }
             Ok(())
         }
@@ -1938,13 +1947,20 @@ async fn run_privacy_team(
             token_file,
             key,
             allow_loopback_http,
-        } => (remote.clone(), token_file.clone(), key.clone(), *allow_loopback_http),
+        } => (
+            remote.clone(),
+            token_file.clone(),
+            key.clone(),
+            *allow_loopback_http,
+        ),
     };
 
     let remote_raw = remote_opt
         .as_deref()
         .or(cfg.remote.as_deref())
-        .ok_or_else(|| anyhow!("connect a server first (`dynodoc login <URL>`) or pass --remote"))?;
+        .ok_or_else(|| {
+            anyhow!("connect a server first (`dynodoc login <URL>`) or pass --remote")
+        })?;
     let base = crate::config::resolve_remote_url(remote_raw, allow_loopback)?;
     let token = String::from_utf8(crate::signing::read_key_file(&token_path)?)?
         .trim()
@@ -1952,7 +1968,8 @@ async fn run_privacy_team(
     let key_path = cfg.resolve_key(key_opt).ok_or_else(|| {
         anyhow!("no device signing key configured — run `dynodoc login` or pass --key")
     })?;
-    let dkeys = crate::signing::load_device_keys(&key_path, &crate::passphrase::Sources::current())?;
+    let dkeys =
+        crate::signing::load_device_keys(&key_path, &crate::passphrase::Sources::current())?;
     let sign = Ed25519KeyPair::from_seed_unchecked(dkeys.seed.as_bytes())
         .map_err(|_| anyhow!("invalid signing key"))?;
     let http = reqwest::Client::builder()
@@ -1981,8 +1998,20 @@ async fn run_privacy_team(
                 .map_err(|e| anyhow!("{e}"))?;
             let stored = StoredKeyPackage {
                 package: bundle.package.clone(),
-                init_secret_hex: hex::encode(bundle.init_private.secret().map_err(|e| anyhow!("{e}"))?.as_bytes()),
-                leaf_secret_hex: hex::encode(bundle.leaf_private.secret().map_err(|e| anyhow!("{e}"))?.as_bytes()),
+                init_secret_hex: hex::encode(
+                    bundle
+                        .init_private
+                        .secret()
+                        .map_err(|e| anyhow!("{e}"))?
+                        .as_bytes(),
+                ),
+                leaf_secret_hex: hex::encode(
+                    bundle
+                        .leaf_private
+                        .secret()
+                        .map_err(|e| anyhow!("{e}"))?
+                        .as_bytes(),
+                ),
             };
             let pkg_file = mls_dir.join(format!("kp-{}.json", bundle.package.init_key));
             crate::private_file::write_new(&pkg_file, &serde_json::to_vec_pretty(&stored)?)?;
@@ -1998,7 +2027,10 @@ async fn run_privacy_team(
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
-                println!("{}", ui.ok("Your device is ready to be added to private team access."));
+                println!(
+                    "{}",
+                    ui.ok("Your device is ready to be added to private team access.")
+                );
             }
             Ok(())
         }
@@ -2036,8 +2068,20 @@ async fn run_privacy_team(
                 project,
                 expected_sender_key: self_welcome.sender_key.clone(),
                 welcome: self_welcome,
-                init_secret_hex: hex::encode(self_bundle.init_private.secret().map_err(|e| anyhow!("{e}"))?.as_bytes()),
-                leaf_secret_hex: hex::encode(self_bundle.leaf_private.secret().map_err(|e| anyhow!("{e}"))?.as_bytes()),
+                init_secret_hex: hex::encode(
+                    self_bundle
+                        .init_private
+                        .secret()
+                        .map_err(|e| anyhow!("{e}"))?
+                        .as_bytes(),
+                ),
+                leaf_secret_hex: hex::encode(
+                    self_bundle
+                        .leaf_private
+                        .secret()
+                        .map_err(|e| anyhow!("{e}"))?
+                        .as_bytes(),
+                ),
                 package: self_bundle.package,
             };
             let state_path = mls_dir.join("state.json");
@@ -2047,7 +2091,9 @@ async fn run_privacy_team(
             } else {
                 crate::private_file::write_new(&state_path, &serde_json::to_vec_pretty(&saved)?)?;
             }
-            let head = group.last_commit_hash_hex().unwrap_or_else(|| "00".repeat(32));
+            let head = group
+                .last_commit_hash_hex()
+                .unwrap_or_else(|| "00".repeat(32));
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2097,7 +2143,9 @@ async fn run_privacy_team(
                 .error_for_status()?
                 .json()
                 .await?;
-            let head = group.last_commit_hash_hex().unwrap_or_else(|| "00".repeat(32));
+            let head = group
+                .last_commit_hash_hex()
+                .unwrap_or_else(|| "00".repeat(32));
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2129,7 +2177,9 @@ async fn run_privacy_team(
                 .error_for_status()?
                 .json()
                 .await?;
-            let head = group.last_commit_hash_hex().unwrap_or_else(|| "00".repeat(32));
+            let head = group
+                .last_commit_hash_hex()
+                .unwrap_or_else(|| "00".repeat(32));
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2143,7 +2193,9 @@ async fn run_privacy_team(
             } else {
                 println!(
                     "{}",
-                    ui.ok("Team access rotated — the removed member can no longer read new changes.")
+                    ui.ok(
+                        "Team access rotated — the removed member can no longer read new changes."
+                    )
                 );
             }
             Ok(())
@@ -2164,7 +2216,9 @@ async fn run_privacy_team(
                 .error_for_status()?
                 .json()
                 .await?;
-            let head = group.last_commit_hash_hex().unwrap_or_else(|| "00".repeat(32));
+            let head = group
+                .last_commit_hash_hex()
+                .unwrap_or_else(|| "00".repeat(32));
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2176,7 +2230,10 @@ async fn run_privacy_team(
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
-                println!("{}", ui.ok("Private team access keys refreshed for all active members."));
+                println!(
+                    "{}",
+                    ui.ok("Private team access keys refreshed for all active members.")
+                );
             }
             Ok(())
         }
@@ -2245,7 +2302,9 @@ async fn run_privacy_team(
                     })?
                 }
             };
-            let head = group.last_commit_hash_hex().unwrap_or_else(|| "00".repeat(32));
+            let head = group
+                .last_commit_hash_hex()
+                .unwrap_or_else(|| "00".repeat(32));
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2399,7 +2458,9 @@ mod tests {
         // Alice's repo + local original file containing sensitive base content.
         let alice_repo_path = dir.join("alice").join(".dynodoc").join("repo.sqlite");
         std::fs::create_dir_all(alice_repo_path.parent().unwrap()).unwrap();
-        let alice_repo = LocalRepository::open(&alice_repo_path, project).await.unwrap();
+        let alice_repo = LocalRepository::open(&alice_repo_path, project)
+            .await
+            .unwrap();
         alice_repo.close().await;
 
         let original_text = format!(
@@ -2423,7 +2484,9 @@ mod tests {
         assert!(pin.local_only);
         let doc = pin.document;
 
-        let alice_repo = LocalRepository::open(&alice_repo_path, project).await.unwrap();
+        let alice_repo = LocalRepository::open(&alice_repo_path, project)
+            .await
+            .unwrap();
         assert!(
             alice_repo.inventory(None, 256).await.unwrap().is_empty(),
             "linked local base must NOT appear in remote transfer inventory"
@@ -2648,7 +2711,10 @@ mod tests {
         crate::sync::upload_for_test(&alice_repo, &client, &signed_v5)
             .await
             .unwrap();
-        client.post("staging/commits", json!(signed_v5)).await.unwrap();
+        client
+            .post("staging/commits", json!(signed_v5))
+            .await
+            .unwrap();
 
         // Inspect EVERY byte on the server: MUST be ONLY 1 encrypted DYNOSEAL blob, 0 base words!
         {
@@ -2668,7 +2734,9 @@ mod tests {
         // 4. Bob pulls onto a completely separate machine holding his own copy of `base_state`.
         let bob_repo_path = dir.join("bob").join(".dynodoc").join("repo.sqlite");
         std::fs::create_dir_all(bob_repo_path.parent().unwrap()).unwrap();
-        let bob_repo = LocalRepository::open(&bob_repo_path, project).await.unwrap();
+        let bob_repo = LocalRepository::open(&bob_repo_path, project)
+            .await
+            .unwrap();
         let fetched = crate::sync::fetch_for_test(&bob_repo, &client, &commit_addr)
             .await
             .unwrap();
@@ -2686,9 +2754,10 @@ mod tests {
         let mut wrong_base = base_state.clone();
         wrong_base.nodes.get_mut(&target_id).unwrap().current_fields =
             json!({"label": "Different starting file"});
-        let err = apply_zk_delta_commit_to_base(&bob_repo, &root_key, &commit_addr, doc, &wrong_base)
-            .await
-            .unwrap_err();
+        let err =
+            apply_zk_delta_commit_to_base(&bob_repo, &root_key, &commit_addr, doc, &wrong_base)
+                .await
+                .unwrap_err();
         assert!(
             err.to_string()
                 .contains("This copy doesn't match the team's starting file yet"),
@@ -2826,7 +2895,10 @@ mod tests {
         let (hdr, _) = seal::Header::parse(&sealed).unwrap();
         assert!(hdr.is_deflated());
         assert!(hdr.is_delta_encoded());
-        assert_eq!(seal::open(&doc, key_id, &cid, &ctx, &sealed).unwrap(), payload);
+        assert_eq!(
+            seal::open(&doc, key_id, &cid, &ctx, &sealed).unwrap(),
+            payload
+        );
         assert_eq!(
             seal::address(&sealed).unwrap().as_str(),
             "ef0ee0f4eaacfd4a6a05bd115b222a2926e9a8414b16bbe221418395f79d0a26"

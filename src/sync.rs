@@ -919,12 +919,9 @@ async fn everyday_sync(
             )
             .await?;
             transfer::fetch(repo, &read_client, &receipt.receipt.head.commit).await?;
-            let _ = verify_remote_reviews(
-                &read_client,
-                scope.project,
-                &receipt.receipt.head.commit,
-            )
-            .await?;
+            let _ =
+                verify_remote_reviews(&read_client, scope.project, &receipt.receipt.head.commit)
+                    .await?;
             track(&read_client, journal, scope, receipt.clone()).await?;
 
             let remote_commit = &receipt.receipt.head.commit;

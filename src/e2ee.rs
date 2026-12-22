@@ -1350,9 +1350,8 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 .clone();
             let objects = fetch(&c, project, &commit, document, &root).await?;
             let (opened, _) = state::read(&root, &objects, project, document, &held)?;
-            let resolved_draft_dir = allow_drafts.then(|| {
-                draft_dir.unwrap_or_else(|| cwd.join(".dynodoc").join("ai-drafts"))
-            });
+            let resolved_draft_dir = allow_drafts
+                .then(|| draft_dir.unwrap_or_else(|| cwd.join(".dynodoc").join("ai-drafts")));
             tracing::info!(
                 %project,
                 %document,

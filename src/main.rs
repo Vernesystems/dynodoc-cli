@@ -1469,7 +1469,9 @@ mod tests {
         assert!(Cli::try_parse_from(["dynodoc", "privacy", "status"]).is_ok());
         assert!(Cli::try_parse_from(["dynodoc", "privacy", "local-only", "on"]).is_ok());
         assert!(Cli::try_parse_from(["dynodoc", "privacy", "hardware-key"]).is_ok());
-        assert!(Cli::try_parse_from(["dynodoc", "ai-helper", "report.docx", "--allow-drafts"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dynodoc", "ai-helper", "report.docx", "--allow-drafts"]).is_ok()
+        );
         assert!(Cli::try_parse_from([
             "dynodoc",
             "verify",
