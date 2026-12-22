@@ -199,6 +199,8 @@ pub struct WorkspaceSnapshot {
     pub server_files: Vec<ServerFileSummary>,
     pub team_activity: Vec<TeamActivityItem>,
     pub server_loaded: bool,
+    pub local_originals_only: bool,
+    pub linked_bases: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +208,8 @@ enum PaletteCommandId {
     Login,
     Sync,
     Stage,
+    LinkCopy,
+    ApproveCommit,
     UnstageAll,
     Commit,
     DiffSelected,
@@ -231,6 +235,18 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
         id: PaletteCommandId::Stage,
         label: "Stage document file",
         hint: "Pick a workspace file or enter a path to stage",
+        shortcut: "a",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::LinkCopy,
+        label: "Link your local copy",
+        hint: "Match and pin an original file on this computer only",
+        shortcut: "l",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ApproveCommit,
+        label: "Approve changes",
+        hint: "Record a verified approval for the selected version",
         shortcut: "a",
     },
     PaletteCommand {
@@ -320,6 +336,10 @@ pub enum Prompt {
         input: String,
         selected: usize,
     },
+    LinkFile {
+        input: String,
+        selected: usize,
+    },
     CommitMessage {
         input: String,
     },
@@ -344,6 +364,8 @@ pub enum PendingAction {
     None,
     InitRepo,
     StageFile(String),
+    LinkFile(String),
+    ApproveCommit(usize),
     UnstageAll,
     Commit(String),
     Sync,
@@ -801,7 +823,21 @@ impl App {
                 }
             }
             KeyCode::Char('l') => {
-                self.open_login_prompt();
+                if self.tab == Tab::Overview && self.snapshot.local_originals_only {
+                    self.prompt = Prompt::LinkFile {
+                        input: String::new(),
+                        selected: 0,
+                    };
+                } else {
+                    self.open_login_prompt();
+                }
+                PendingAction::None
+            }
+            KeyCode::Char('L') => {
+                self.prompt = Prompt::LinkFile {
+                    input: String::new(),
+                    selected: 0,
+                };
                 PendingAction::None
             }
             KeyCode::Char('C') => {
@@ -853,7 +889,21 @@ impl App {
                 PendingAction::None
             }
             KeyCode::Char('l') => {
-                self.open_login_prompt();
+                if self.tab == Tab::Overview && self.snapshot.local_originals_only {
+                    self.prompt = Prompt::LinkFile {
+                        input: String::new(),
+                        selected: 0,
+                    };
+                } else {
+                    self.open_login_prompt();
+                }
+                PendingAction::None
+            }
+            KeyCode::Char('L') => {
+                self.prompt = Prompt::LinkFile {
+                    input: String::new(),
+                    selected: 0,
+                };
                 PendingAction::None
             }
             KeyCode::Char('i') => {
@@ -934,9 +984,15 @@ impl App {
                 KeyCode::Char('d') | KeyCode::Enter if !self.snapshot.commits.is_empty() => {
                     PendingAction::LoadCommitDiff(self.history_idx)
                 }
+                KeyCode::Char('a') if !self.snapshot.commits.is_empty() => {
+                    PendingAction::ApproveCommit(self.history_idx)
+                }
                 _ => PendingAction::None,
             },
             Tab::Diff => match code {
+                KeyCode::Char('a') if !self.snapshot.commits.is_empty() => {
+                    PendingAction::ApproveCommit(self.history_idx)
+                }
                 KeyCode::Char('s') => {
                     if let Some(ref mut d) = self.diff {
                         d.mode = d.mode.toggle();
@@ -1002,6 +1058,22 @@ impl App {
                     selected: 0,
                 };
                 PendingAction::None
+            }
+            PaletteCommandId::LinkCopy => {
+                self.tab = Tab::Overview;
+                self.prompt = Prompt::LinkFile {
+                    input: String::new(),
+                    selected: 0,
+                };
+                PendingAction::None
+            }
+            PaletteCommandId::ApproveCommit => {
+                if self.snapshot.commits.is_empty() {
+                    self.set_banner(BannerKind::Info, "No saved versions to approve yet.");
+                    PendingAction::None
+                } else {
+                    PendingAction::ApproveCommit(self.history_idx)
+                }
             }
             PaletteCommandId::UnstageAll => {
                 self.tab = Tab::Overview;
@@ -1083,7 +1155,7 @@ impl App {
                 return PendingAction::None;
             }
             KeyCode::Down => match &mut self.prompt {
-                Prompt::StageFile { input, selected } => {
+                Prompt::StageFile { input, selected } | Prompt::LinkFile { input, selected } => {
                     let q = input.trim().to_ascii_lowercase();
                     let count = self
                         .snapshot
@@ -1100,7 +1172,7 @@ impl App {
                 _ => {}
             },
             KeyCode::Up => match &mut self.prompt {
-                Prompt::StageFile { input, selected } => {
+                Prompt::StageFile { input, selected } | Prompt::LinkFile { input, selected } => {
                     let q = input.trim().to_ascii_lowercase();
                     let count = self
                         .snapshot
@@ -1131,6 +1203,20 @@ impl App {
                             PendingAction::None
                         } else {
                             PendingAction::StageFile(chosen)
+                        }
+                    }
+                    Prompt::LinkFile { input, selected } => {
+                        let trimmed = input.trim().to_owned();
+                        let chosen = self
+                            .filtered_workspace_files(&trimmed)
+                            .get(selected)
+                            .map(|f| f.rel_path.clone())
+                            .unwrap_or(trimmed);
+                        if chosen.is_empty() {
+                            self.set_banner(BannerKind::Info, "Link cancelled (empty path).");
+                            PendingAction::None
+                        } else {
+                            PendingAction::LinkFile(chosen)
                         }
                     }
                     Prompt::CommandPalette { query, selected } => {
@@ -1201,7 +1287,7 @@ impl App {
                 }
             }
             KeyCode::Backspace => match &mut self.prompt {
-                Prompt::StageFile { input, selected } => {
+                Prompt::StageFile { input, selected } | Prompt::LinkFile { input, selected } => {
                     input.pop();
                     *selected = 0;
                 }
@@ -1231,7 +1317,7 @@ impl App {
                 Prompt::None | Prompt::Help => {}
             },
             KeyCode::Char(ch) => match &mut self.prompt {
-                Prompt::StageFile { input, selected } => {
+                Prompt::StageFile { input, selected } | Prompt::LinkFile { input, selected } => {
                     input.push(ch);
                     *selected = 0;
                 }
@@ -1530,6 +1616,51 @@ pub async fn run(
                             );
                         }
                         Err(err) => app.set_banner(BannerKind::Err, format!("Stage failed: {err}")),
+                    }
+                }
+                PendingAction::LinkFile(path_str) => {
+                    match crate::privacy::link_file_quiet(
+                        repo_opt.clone(),
+                        project_opt,
+                        PathBuf::from(&path_str),
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok((_pin, msg)) => {
+                            let snap = load_snapshot(
+                                repo_opt.clone(),
+                                project_opt,
+                                allow_loopback_http,
+                                true,
+                            )
+                            .await?;
+                            app.update_snapshot(snap);
+                            app.set_banner(BannerKind::Ok, msg);
+                        }
+                        Err(err) => {
+                            app.set_banner(BannerKind::Err, format!("Link local copy failed: {err}"))
+                        }
+                    }
+                }
+                PendingAction::ApproveCommit(idx) => {
+                    if let Some(commit) = app.snapshot.commits.get(idx).cloned() {
+                        match crate::privacy::approve_commit_quiet(
+                            repo_opt.clone(),
+                            project_opt,
+                            commit.address,
+                            allow_loopback_http,
+                        )
+                        .await
+                        {
+                            Ok(msg) => app.set_banner(BannerKind::Ok, msg),
+                            Err(err) => {
+                                app.set_banner(BannerKind::Err, format!("Approval failed: {err}"))
+                            }
+                        }
+                    } else {
+                        app.set_banner(BannerKind::Info, "No version selected to approve.");
                     }
                 }
                 PendingAction::UnstageAll => {
@@ -2052,6 +2183,8 @@ async fn load_snapshot(
     let mut branches = Vec::new();
     let mut staged = Vec::new();
     let mut commits = Vec::new();
+    let local_originals_only = cfg.local_originals_only.unwrap_or(false);
+    let mut linked_bases = 0usize;
 
     if let Some(ref path) = repo_path {
         if project.is_none() {
@@ -2059,6 +2192,9 @@ async fn load_snapshot(
         }
         if let Some(pid) = project {
             if let Ok(repo) = LocalRepository::open(path, pid).await {
+                if let Ok(pins) = repo.list_local_bases().await {
+                    linked_bases = pins.len();
+                }
                 if let Ok(branch_list) = repo.branches().await {
                     for (name, head) in branch_list {
                         branches.push((name, head.commit.as_str().to_owned()));
@@ -2144,6 +2280,8 @@ async fn load_snapshot(
         server_files: Vec::new(),
         team_activity: Vec::new(),
         server_loaded: false,
+        local_originals_only,
+        linked_bases,
     })
 }
 
@@ -2236,6 +2374,20 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     } else {
         None
     };
+    let privacy_pill = if snap.local_originals_only || snap.linked_bases > 0 {
+        if snap.linked_bases > 0 {
+            Some(st.pill(PillKind::Ok, "Protected · Local Originals Only"))
+        } else {
+            Some(st.pill(PillKind::Warn, "Link local file"))
+        }
+    } else {
+        None
+    };
+    let verified_pill = if snap.signed_in && !snap.commits.is_empty() {
+        Some(st.pill(PillKind::Ok, "Verified"))
+    } else {
+        None
+    };
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -2245,6 +2397,14 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
 
     let mut right = Vec::new();
+    if let Some(pp) = privacy_pill {
+        right.push(pp);
+        right.push(Span::raw(" "));
+    }
+    if let Some(vp) = verified_pill {
+        right.push(vp);
+        right.push(Span::raw(" "));
+    }
     if let Some(sp) = staged_pill {
         right.push(sp);
         right.push(Span::raw(" "));
@@ -3303,19 +3463,35 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
         ]
     } else {
         match app.tab {
-            Tab::Overview => &[
-                ("a", "stage"),
-                ("u", "unstage"),
-                ("c", "commit"),
-                ("s", "sync"),
-                ("ctrl+k", "commands"),
-                ("t", "theme"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
+            Tab::Overview => {
+                if app.snapshot.local_originals_only {
+                    &[
+                        ("a", "stage"),
+                        ("l", "link copy"),
+                        ("c", "commit"),
+                        ("s", "sync"),
+                        ("ctrl+k", "commands"),
+                        ("t", "theme"),
+                        ("?", "help"),
+                        ("q", "quit"),
+                    ]
+                } else {
+                    &[
+                        ("a", "stage"),
+                        ("u", "unstage"),
+                        ("c", "commit"),
+                        ("s", "sync"),
+                        ("L", "link copy"),
+                        ("ctrl+k", "commands"),
+                        ("?", "help"),
+                        ("q", "quit"),
+                    ]
+                }
+            }
             Tab::History => &[
                 ("↑↓", "select"),
                 ("d/enter", "diff"),
+                ("a", "approve"),
                 ("r", "refresh"),
                 ("ctrl+k", "commands"),
                 ("?", "help"),
@@ -3324,9 +3500,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
             Tab::Diff => &[
                 ("↑↓", "scroll"),
                 ("s", "split/unified"),
+                ("a", "approve"),
                 ("f", "next file"),
                 ("esc", "back"),
-                ("ctrl+k", "commands"),
                 ("q", "quit"),
             ],
             Tab::Projects => &[
@@ -3378,12 +3554,17 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
 
 fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, app: &App, st: &TuiStyle) {
     match &app.prompt {
-        Prompt::StageFile { input, selected } => {
+        Prompt::StageFile { input, selected } | Prompt::LinkFile { input, selected } => {
+            let is_link = matches!(app.prompt, Prompt::LinkFile { .. });
             let candidates = app.filtered_workspace_files(input);
             let popup = centered_rect(72, 16, area);
             frame.render_widget(Clear, popup);
 
-            let block = st.modal_block("Stage File (filter or type path)");
+            let block = st.modal_block(if is_link {
+                "Link Your Local Copy (kept on this computer only)"
+            } else {
+                "Stage File (filter or type path)"
+            });
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
 
@@ -3803,6 +3984,8 @@ mod tests {
             server_files: vec![],
             team_activity: vec![],
             server_loaded: false,
+            local_originals_only: false,
+            linked_bases: 0,
         }
     }
 
@@ -3994,5 +4177,50 @@ mod tests {
         // Ctrl+C quits immediately
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn privacy_status_pills_and_approve_and_link_shortcuts_render_plain_english() {
+        // 1. Unlinked local-originals-only workspace shows "Link local file" pill and `l link copy`.
+        let mut snap = sample_snapshot(true);
+        snap.local_originals_only = true;
+        snap.linked_bases = 0;
+        let mut app = App::new(snap);
+        app.color_profile = ColorProfile::TrueColor;
+        let mut terminal = Terminal::new(TestBackend::new(130, 30)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let unlinked = buffer_text(&terminal);
+        assert!(unlinked.contains("Link local file"), "{unlinked}");
+        assert!(unlinked.contains("link copy"), "{unlinked}");
+
+        // Pressing `l` on Overview opens the Link Your Local Copy picker.
+        app.handle_key(key(KeyCode::Char('l')));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let modal = buffer_text(&terminal);
+        assert!(modal.contains("Link Your Local Copy"), "{modal}");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            PendingAction::LinkFile("contract.docx".into())
+        );
+
+        // 2. Linked local-originals-only workspace shows "Protected · Local Originals Only" and "Verified".
+        app.snapshot.linked_bases = 1;
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let linked = buffer_text(&terminal);
+        assert!(
+            linked.contains("Protected · Local Originals Only"),
+            "{linked}"
+        );
+        assert!(linked.contains("Verified"), "{linked}");
+
+        // 3. History tab exposes `a approve` and triggers ApproveCommit.
+        app.handle_key(key(KeyCode::Char('2')));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let hist = buffer_text(&terminal);
+        assert!(hist.contains("approve"), "{hist}");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('a'))),
+            PendingAction::ApproveCommit(0)
+        );
     }
 }
