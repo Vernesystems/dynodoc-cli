@@ -32,6 +32,7 @@ mod keystore;
 mod login;
 mod mcp;
 mod passphrase;
+mod privacy;
 mod private_file;
 mod receipt;
 mod remote;
@@ -344,7 +345,94 @@ enum Command {
     Sync(sync::Options),
     /// Encrypted projects (pre-release, not independently reviewed): keys, members, epochs, escrow, sealed files and delegation.
     E2ee(e2ee::Options),
-    /// Offline verification of archives, state exports, attestations, and transparency bundles.
+    /// Link your local original file so only encrypted changes sync online (alias: `bind`).
+    #[command(visible_alias = "bind")]
+    Link {
+        /// Local original document file to keep on this computer only.
+        file: PathBuf,
+        /// Optional file ID in the project (auto-matched when omitted).
+        #[arg(long)]
+        document: Option<Uuid>,
+        /// Optional expected starting file proof (auto-checked against branch head when available).
+        #[arg(long)]
+        expect_root: Option<String>,
+        /// Show technical verification details.
+        #[arg(long)]
+        details: bool,
+    },
+    /// Send or receive a private copy with a teammate (disappears after one download or 1 hour; alias: `relay`).
+    #[command(visible_alias = "relay")]
+    ShareCopy {
+        #[command(subcommand)]
+        action: privacy::ShareCopyAction,
+    },
+    /// Approve changes with a verified device or hardware key signature.
+    Approve {
+        /// Version address or branch name (defaults to current branch head).
+        candidate: Option<String>,
+        /// Branch name (defaults to `DYNODOC_BRANCH` or `main`).
+        #[arg(long, env = "DYNODOC_BRANCH")]
+        branch: Option<String>,
+        /// Request changes instead of approving.
+        #[arg(long)]
+        request_changes: bool,
+        /// Optional private encrypted note attached to this approval.
+        #[arg(long)]
+        note: Option<String>,
+        /// Optional automatic resolution-set fingerprint to bind.
+        #[arg(long)]
+        resolution_set: Option<String>,
+        /// Device key file or hardware security key (`pkcs11:token=...;object=...`).
+        #[arg(long, env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
+        /// Remote server config (`remote.json`).
+        #[arg(long, env = "DYNODOC_REMOTE")]
+        remote: Option<PathBuf>,
+        /// Synthetic local tests only.
+        #[arg(long)]
+        allow_loopback_http: bool,
+        /// Show technical signature details.
+        #[arg(long)]
+        details: bool,
+    },
+    /// Manage local-originals-only protection, team access keys, and hardware security keys.
+    Privacy {
+        #[command(subcommand)]
+        action: privacy::PrivacyAction,
+    },
+    /// Run a local AI helper on this computer (reads private files locally; `--allow-drafts` saves uncommitted draft suggestions for your review).
+    AiHelper {
+        /// Optional local document file to open directly (omit when using `--commit` & `--document`).
+        file: Option<PathBuf>,
+        /// Delegated commit address (when opening a remote private file).
+        #[arg(long)]
+        commit: Option<String>,
+        /// File UUID (required with `--commit`).
+        #[arg(long)]
+        document: Option<Uuid>,
+        /// Display name shown to the local AI helper.
+        #[arg(long)]
+        name: Option<String>,
+        /// Opt-in: let the local AI helper save uncommitted draft suggestions on disk for your review (never commits, signs, approves, or syncs).
+        #[arg(long)]
+        allow_drafts: bool,
+        /// Folder for uncommitted local drafts (defaults to `.dynodoc/ai-drafts`).
+        #[arg(long)]
+        draft_dir: Option<PathBuf>,
+        /// Server URL or remote.json path (for delegated remote files).
+        #[arg(long, env = "DYNODOC_REMOTE")]
+        remote: Option<String>,
+        /// Account bearer token file (for delegated remote files).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Agent key file (for delegated remote files).
+        #[arg(long, env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
+        /// Synthetic local tests only.
+        #[arg(long)]
+        allow_loopback_http: bool,
+    },
+    /// Offline verification of archives, state exports, attestations, approvals, and transparency bundles.
     Verify {
         #[command(subcommand)]
         action: VerifyAction,
@@ -455,6 +543,31 @@ enum VerifyAction {
         /// Exit non-zero below this level.
         #[arg(long, value_enum)]
         require: Option<sync::RequiredLevel>,
+    },
+    /// Verify reviewer approval signatures locally (offline file or remote).
+    #[command(visible_alias = "approvals")]
+    Reviews {
+        /// Optional local JSON file containing signed approvals (fetches from remote when omitted).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Expected project UUID.
+        #[arg(long, env = "DYNODOC_PROJECT")]
+        project: Uuid,
+        /// Version commit address whose approvals to check.
+        #[arg(long, visible_alias = "commit")]
+        candidate: String,
+        /// Optional trusted reviewer public key (repeatable).
+        #[arg(long)]
+        trusted_key: Vec<String>,
+        #[arg(long, env = "DYNODOC_REMOTE")]
+        remote: Option<PathBuf>,
+        #[arg(long, env = "DYNODOC_KEY")]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        allow_loopback_http: bool,
+        /// Show technical key and signature details.
+        #[arg(long)]
+        details: bool,
     },
 }
 
@@ -854,6 +967,82 @@ async fn run() -> anyhow::Result<()> {
             sync::run_with_options(options, quiet_output, json_output).await
         }
         Command::E2ee(options) => e2ee::run(options).await,
+        Command::Link {
+            file,
+            document,
+            expect_root,
+            details,
+        } => {
+            privacy::run_link(
+                global_repo,
+                global_project,
+                file,
+                document,
+                expect_root,
+                details,
+                json_output,
+            )
+            .await
+        }
+        Command::ShareCopy { action } => privacy::run_share_copy(action, json_output).await,
+        Command::Approve {
+            candidate,
+            branch,
+            request_changes,
+            note,
+            resolution_set,
+            key,
+            remote,
+            allow_loopback_http,
+            details,
+        } => {
+            privacy::run_approve(
+                global_repo,
+                global_project,
+                candidate,
+                branch,
+                request_changes,
+                note,
+                resolution_set,
+                key,
+                remote,
+                allow_loopback_http,
+                details,
+                json_output,
+            )
+            .await
+        }
+        Command::Privacy { action } => {
+            privacy::run_privacy(global_repo, global_project, action, json_output).await
+        }
+        Command::AiHelper {
+            file,
+            commit,
+            document,
+            name,
+            allow_drafts,
+            draft_dir,
+            remote,
+            token_file,
+            key,
+            allow_loopback_http,
+        } => {
+            privacy::run_ai_helper(
+                global_repo,
+                global_project,
+                file,
+                commit,
+                document,
+                name,
+                allow_drafts,
+                draft_dir,
+                remote,
+                token_file,
+                key,
+                allow_loopback_http,
+            )
+            .await
+        }
         Command::ExportToken(options) => export_token::run_with_options(options, json_output).await,
         Command::Receipt {
             journal,
@@ -980,6 +1169,29 @@ async fn run() -> anyhow::Result<()> {
                     journal,
                     require,
                 })
+                .await
+            }
+            VerifyAction::Reviews {
+                file,
+                project,
+                candidate,
+                trusted_key,
+                remote,
+                key,
+                allow_loopback_http,
+                details,
+            } => {
+                privacy::run_verify_reviews(
+                    file,
+                    project,
+                    candidate,
+                    trusted_key,
+                    remote,
+                    key,
+                    allow_loopback_http,
+                    details,
+                    json_output,
+                )
                 .await
             }
         },
@@ -1217,7 +1429,7 @@ mod tests {
         assert!(Cli::try_parse_from(["dynodoc", "escrow", "verify"]).is_err());
         assert!(Cli::try_parse_from(["dynodoc", "transparency", "verify-anchor"]).is_err());
 
-        // `verify` groups offline archive, state-export, attestation, anchor, and bundle checks
+        // `verify` groups offline archive, state-export, attestation, anchor, bundle, and review checks
         assert!(Cli::try_parse_from([
             "dynodoc",
             "verify",
@@ -1227,6 +1439,47 @@ mod tests {
             project,
             "--expect-head",
             &"a".repeat(64),
+        ])
+        .is_ok());
+
+        // Plain-English zero-knowledge privacy commands & aliases
+        assert!(Cli::try_parse_from(["dynodoc", "link", "report.docx"]).is_ok());
+        assert!(Cli::try_parse_from(["dynodoc", "bind", "report.docx"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "dynodoc",
+            "share-copy",
+            "send",
+            "report.docx",
+            "--document",
+            project
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "dynodoc",
+            "relay",
+            "get",
+            "--document",
+            project,
+            "--out",
+            "copy.docx"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["dynodoc", "approve"]).is_ok());
+        assert!(Cli::try_parse_from(["dynodoc", "sync", "approve"]).is_ok());
+        assert!(Cli::try_parse_from(["dynodoc", "privacy", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["dynodoc", "privacy", "local-only", "on"]).is_ok());
+        assert!(Cli::try_parse_from(["dynodoc", "privacy", "hardware-key"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dynodoc", "ai-helper", "report.docx", "--allow-drafts"]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "dynodoc",
+            "verify",
+            "reviews",
+            "--project",
+            project,
+            "--candidate",
+            &"a".repeat(64)
         ])
         .is_ok());
     }

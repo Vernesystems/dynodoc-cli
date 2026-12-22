@@ -3026,6 +3026,7 @@ mod tests {
         ) -> Address {
             let commit = Commit {
                 sealed: None,
+                zk_delta: None,
                 version: 1,
                 project: self.project,
                 parents: parents.iter().map(|a| (*a).clone()).collect(),
@@ -6651,6 +6652,7 @@ mod tests {
         );
         let commit = engine_core::repository::Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project: project_id,
             parents: vec![],
@@ -6767,6 +6769,7 @@ mod tests {
         let f_fake = f.file(doc1, &[(0, "False content")]).await;
         let commit = engine_core::repository::Commit {
             sealed: None,
+            zk_delta: None,
             version: 2,
             project: f.project,
             parents: vec![c2.clone()],
@@ -7018,12 +7021,12 @@ mod tests {
             }
         }
 
-        // Schema 5 (unsupported; 4 is the horizon schema) must fail rather than proceed
+        // Schema 6 (unsupported; 5 is the local-base ZK schema) must fail rather than proceed
         {
             let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
                 .await
                 .unwrap();
-            sqlx::query("update local_meta set version=5")
+            sqlx::query("update local_meta set version=6")
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -7364,6 +7367,7 @@ mod tests {
             relocations: Vec::new(),
             merge_policy: None,
             sealed: None,
+            zk_delta: None,
         };
         let signed = SignedCommit::sign(commit, &key_pair).unwrap();
         let source_addr = signed.commit.address().unwrap();

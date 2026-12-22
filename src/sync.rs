@@ -178,6 +178,23 @@ pub enum Action {
         #[command(subcommand)]
         action: ReleaseAction,
     },
+    /// Approve (or request changes on) a synced version with a verified device or hardware key signature.
+    Approve {
+        /// Version address or branch name (defaults to current branch head).
+        candidate: Option<String>,
+        /// Request changes instead of approving.
+        #[arg(long)]
+        request_changes: bool,
+        /// Optional private encrypted review note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Optional automatic resolution-set fingerprint to bind.
+        #[arg(long)]
+        resolution_set: Option<String>,
+        /// Show technical signature details.
+        #[arg(long)]
+        details: bool,
+    },
 }
 #[derive(Subcommand, Debug, Clone)]
 pub enum ReleaseAction {
@@ -409,6 +426,30 @@ pub async fn run_with_options(
         project: resolved_project,
         branch: branch.clone(),
     };
+    if let Some(Action::Approve {
+        candidate,
+        request_changes,
+        note,
+        resolution_set,
+        details,
+    }) = options.action.clone()
+    {
+        return crate::privacy::run_approve(
+            options.repo,
+            options.project,
+            candidate,
+            options.branch,
+            request_changes,
+            note,
+            resolution_set,
+            options.key,
+            options.remote,
+            options.allow_loopback_http,
+            details,
+            json_output,
+        )
+        .await;
+    }
     if let Some(Action::Release { ref action }) = options.action {
         let mut client =
             resolve_credentials(&options, resolved_project, resolved_key.as_deref(), remote)?;
@@ -645,7 +686,7 @@ pub async fn run_with_options(
                     "version": 1,
                 })))
             }
-            Action::Release { .. } => unreachable!(),
+            Action::Release { .. } | Action::Approve { .. } => unreachable!(),
             Action::Tracking => unreachable!(),
         }
     }
@@ -878,6 +919,9 @@ async fn everyday_sync(
             )
             .await?;
             transfer::fetch(repo, &read_client, &receipt.receipt.head.commit).await?;
+            let _ =
+                verify_remote_reviews(&read_client, scope.project, &receipt.receipt.head.commit)
+                    .await?;
             track(&read_client, journal, scope, receipt.clone()).await?;
 
             let remote_commit = &receipt.receipt.head.commit;
@@ -1031,6 +1075,8 @@ async fn pull(
         .ok_or_else(|| anyhow!("remote branch is absent"))?;
     proof(client, journal, scope, &receipt).await?;
     transfer::fetch(repo, client, &receipt.receipt.head.commit).await?;
+    let verified_approvals =
+        verify_remote_reviews(client, scope.project, &receipt.receipt.head.commit).await?;
     track(client, journal, scope, receipt.clone()).await?;
     if let Some(head) = expected {
         if head.commit == receipt.receipt.head.commit {
@@ -1039,7 +1085,7 @@ async fn pull(
                 "local branch changed during pull"
             );
             return Ok(
-                json!({"local_head":head,"remote_head":receipt.receipt.head,"local_branch_changed":false,"native_file_changed":false}),
+                json!({"local_head":head,"remote_head":receipt.receipt.head,"local_branch_changed":false,"native_file_changed":false,"verified_approvals":verified_approvals}),
             );
         }
         let local_hex = head.commit.as_str();
@@ -1059,8 +1105,52 @@ async fn pull(
         .compare_and_swap(branch, expected, &receipt.receipt.head.commit)
         .await?;
     Ok(
-        json!({"local_head":head,"remote_head":receipt.receipt.head,"local_branch_changed":true,"native_file_changed":false}),
+        json!({"local_head":head,"remote_head":receipt.receipt.head,"local_branch_changed":true,"native_file_changed":false,"verified_approvals":verified_approvals}),
     )
+}
+
+/// Fetch and verify every signed human approval attached to `candidate` on the remote.
+/// Fails closed if any returned signed review fails Ed25519 verification; silently returns 0
+/// when the remote has no reviews endpoint (404).
+pub(crate) async fn verify_remote_reviews(
+    client: &Client,
+    project: Uuid,
+    candidate: &Address,
+) -> anyhow::Result<usize> {
+    let page: Option<Value> = client
+        .get_optional(
+            "history/reviews",
+            &[
+                ("candidate", candidate.as_str().to_owned()),
+                ("limit", "256".into()),
+            ],
+            512 * 1024,
+        )
+        .await?;
+    let Some(page) = page else {
+        return Ok(0);
+    };
+    let items = page["items"].as_array().cloned().unwrap_or_default();
+    let verified = crate::privacy::verify_review_items(project, candidate, &items, &[])?;
+    Ok(verified.len())
+}
+
+#[cfg(test)]
+pub(crate) async fn upload_for_test(
+    repo: &LocalRepository,
+    client: &Client,
+    signed: &SignedCommit,
+) -> anyhow::Result<()> {
+    transfer::upload(repo, client, signed).await
+}
+
+#[cfg(test)]
+pub(crate) async fn fetch_for_test(
+    repo: &LocalRepository,
+    client: &Client,
+    candidate: &Address,
+) -> anyhow::Result<usize> {
+    transfer::fetch(repo, client, candidate).await
 }
 
 /// The recorded break that follows `pin_key` and names `new_key`.
