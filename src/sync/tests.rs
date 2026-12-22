@@ -95,6 +95,7 @@ async fn commit(
     let signed = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project: repo.project(),
             parents,
@@ -1416,6 +1417,7 @@ fn make_test_commit(
     SignedCommit::sign(
         engine_core::repository::Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents,

@@ -60,3 +60,12 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Local development patch against the sibling `dynodoc-engine` `feat/zk-closed-loop-e2ee`
+# checkout. Coordinator: switch these four entries (or update the [dependencies] tag/branch)
+# to the pushed `dynodoc-engine` branch ref before opening the PR.
+[patch."https://github.com/Vernesystems/dynodoc-engine"]
+engine-shared = { path = "../dynodoc-engine/crates/engine-shared" }
+engine-core = { path = "../dynodoc-engine/crates/engine-core" }
+engine-agent = { path = "../dynodoc-engine/crates/engine-agent" }
+engine-mcp = { path = "../dynodoc-engine/crates/engine-mcp" }

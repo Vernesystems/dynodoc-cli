@@ -31,7 +31,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-mod local_mcp;
+pub(crate) mod local_mcp;
 
 #[derive(Args)]
 pub struct Options {
@@ -51,6 +51,38 @@ pub struct Options {
     allow_loopback_http: bool,
     #[command(subcommand)]
     action: Action,
+}
+
+impl Options {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_mcp(
+        remote: Option<String>,
+        token_file: Option<PathBuf>,
+        key: Option<PathBuf>,
+        allow_loopback_http: bool,
+        project: Uuid,
+        commit: String,
+        document: Uuid,
+        name: String,
+        allow_drafts: bool,
+        draft_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            remote,
+            token_file,
+            key,
+            pins_file: None,
+            allow_loopback_http,
+            action: Action::Mcp {
+                project,
+                commit,
+                document,
+                name,
+                allow_drafts,
+                draft_dir,
+            },
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -231,9 +263,9 @@ pub enum Action {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Serve one delegated sealed file to a local AI assistant over MCP (stdio), read-only.
-    /// `--key` is the agent's own key; the file must have been delegated to it by a person
-    /// with `delegate`. The text is decrypted in memory on this device only.
+    /// Serve one delegated private file to a local AI helper over MCP (stdio), read-only by default.
+    /// Pass `--allow-drafts` to let the AI save uncommitted local draft suggestions on disk
+    /// for your review (it can never commit, sign, approve, or push).
     Mcp {
         #[arg(long, env = "DYNODOC_PROJECT")]
         project: Uuid,
@@ -245,6 +277,13 @@ pub enum Action {
         /// the delegation does not include).
         #[arg(long, default_value = "delegated file")]
         name: String,
+        /// Opt-in: let the local AI helper save uncommitted draft suggestions on disk for your
+        /// review (never commits, signs, approves, or syncs online).
+        #[arg(long)]
+        allow_drafts: bool,
+        /// Folder where uncommitted local draft suggestions are saved (defaults to `.dynodoc/ai-drafts`).
+        #[arg(long)]
+        draft_dir: Option<PathBuf>,
     },
     /// Delegate one file, read-only, to a local agent's key for a limited time. Asks for
     /// your typed consent on this terminal (design 8.3); never from an agent's input.
@@ -655,6 +694,7 @@ impl Client {
                 project_resolutions: Vec::new(),
                 relocations: Vec::new(),
                 sealed: Some(Box::new(sealed)),
+                zk_delta: None,
             },
             &self.sign,
         )?;
@@ -1264,6 +1304,8 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             commit,
             document,
             name,
+            allow_drafts,
+            draft_dir,
         } => {
             let (_, log) = c.log(project).await?;
             let records = c.epochs(project, &log).await?;
@@ -1308,16 +1350,41 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                 .clone();
             let objects = fetch(&c, project, &commit, document, &root).await?;
             let (opened, _) = state::read(&root, &objects, project, document, &held)?;
-            tracing::info!(%project, %document, "local MCP server for one encrypted file ready on stdio (read only)");
+            let resolved_draft_dir = allow_drafts.then(|| {
+                draft_dir.unwrap_or_else(|| cwd.join(".dynodoc").join("ai-drafts"))
+            });
+            tracing::info!(
+                %project,
+                %document,
+                allow_drafts,
+                "local AI helper for private file ready on stdio"
+            );
             let backend = local_mcp::SealedBackend {
                 document,
                 name,
                 state: opened,
+                allow_drafts,
+                draft_dir: resolved_draft_dir,
             };
-            engine_mcp::Server::new(backend, engine_mcp::Profile::read_only())
+            if allow_drafts {
+                let confirmer = std::sync::Arc::new(crate::mcp::confirm::Confirmer {
+                    project,
+                    file: crate::mcp::confirm::default_file(),
+                });
+                engine_mcp::Server::with_human_confirmation(
+                    backend,
+                    engine_mcp::Profile::full(),
+                    confirmer,
+                )
                 .serve_stdio()
                 .await
                 .context("standard input/output failed")?;
+            } else {
+                engine_mcp::Server::new(backend, engine_mcp::Profile::read_only())
+                    .serve_stdio()
+                    .await
+                    .context("standard input/output failed")?;
+            }
         }
         Action::Delegate {
             project,

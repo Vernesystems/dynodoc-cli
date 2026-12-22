@@ -446,6 +446,6 @@ impl Session for DeviceSession {
     }
 }
 
-mod confirm;
+pub(crate) mod confirm;
 #[cfg(test)]
 mod tests;
