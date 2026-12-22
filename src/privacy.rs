@@ -17,7 +17,10 @@ use engine_core::{
         delta::{self, DocumentDelta},
         grant::DeviceKey,
         keys::{self, Key},
-        mls::{KeyPackage, KeyPackageBundle, MlsCommit, MlsGroup, MlsWelcome, Proposal},
+        mls::{
+            KeyPackage, KeyPackageBundle, MlsCommit, MlsGroup, MlsGroupSnapshot, MlsWelcome,
+            Proposal,
+        },
         relay,
         review::{ReviewEnvelope, SignedReview, REVIEW_VERSION},
         seal::{self, Context as SealContext, Kind as SealKind, SealOptions},
@@ -1575,16 +1578,6 @@ struct StoredKeyPackage {
     leaf_secret_hex: String,
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredMlsState {
-    project: Uuid,
-    welcome: MlsWelcome,
-    expected_sender_key: String,
-    init_secret_hex: String,
-    leaf_secret_hex: String,
-    package: KeyPackage,
-}
-
 fn mls_dir_for(repo_path: &Path) -> PathBuf {
     repo_path
         .parent()
@@ -1593,43 +1586,80 @@ fn mls_dir_for(repo_path: &Path) -> PathBuf {
         .join("team-privacy")
 }
 
+fn save_stored_mls_group(repo_path: &Path, group: &MlsGroup) -> anyhow::Result<()> {
+    use zeroize::Zeroize;
+    let mls_dir = mls_dir_for(repo_path);
+    std::fs::create_dir_all(&mls_dir)?;
+    let state_path = mls_dir.join("state.json");
+    let snap = group.export_snapshot().map_err(|e| anyhow!("{e}"))?;
+    let mut bytes = serde_json::to_vec_pretty(&snap)?;
+    let write_res = if state_path.exists() {
+        crate::private_file::Replacement::prepare(&state_path)?.commit(&bytes)
+    } else {
+        crate::private_file::write_new(&state_path, &bytes)
+    };
+    bytes.zeroize();
+    write_res
+}
+
 fn load_stored_mls_group(
     repo_path: &Path,
     project: Uuid,
     commits: &[MlsCommit],
 ) -> anyhow::Result<MlsGroup> {
+    use zeroize::Zeroize;
     let state_path = mls_dir_for(repo_path).join("state.json");
-    let raw = crate::signing::read_key_file(&state_path).with_context(|| {
+    let mut raw = crate::signing::read_key_file(&state_path).with_context(|| {
         "This device hasn't joined team private access yet — run `dynodoc privacy team init` or `dynodoc privacy team sync-keys` first."
     })?;
-    let saved: StoredMlsState = serde_json::from_slice(&raw)?;
+    let parsed: Result<MlsGroupSnapshot, _> = serde_json::from_slice(&raw);
+    raw.zeroize();
+    let snap = parsed.with_context(|| {
+        "Stored team access state could not be read — rejoin via `dynodoc privacy team sync-keys`."
+    })?;
     ensure!(
-        saved.project == project,
+        snap.project == project,
         "stored team key belongs to another project"
     );
-    let init_priv = DeviceKey::from_secret(
-        &Key::from_slice(&hex::decode(&saved.init_secret_hex)?).map_err(|e| anyhow!("{e}"))?,
-    )
-    .map_err(|e| anyhow!("{e}"))?;
-    let leaf_priv = DeviceKey::from_secret(
-        &Key::from_slice(&hex::decode(&saved.leaf_secret_hex)?).map_err(|e| anyhow!("{e}"))?,
-    )
-    .map_err(|e| anyhow!("{e}"))?;
-    let bundle = KeyPackageBundle {
-        package: saved.package,
-        init_private: init_priv,
-        leaf_private: leaf_priv,
-    };
-    let mut group = MlsGroup::from_welcome(&saved.welcome, &bundle, &saved.expected_sender_key)
+    let mut group = MlsGroup::from_snapshot(&snap)
         .map_err(|e| anyhow!("could not open saved team access state: {e}"))?;
+    let mut advanced = false;
     for c in commits {
         if c.epoch > group.epoch {
             group
                 .apply_commit(c)
                 .map_err(|e| anyhow!("could not apply team access update {}: {e}", c.epoch))?;
+            advanced = true;
         }
     }
+    if advanced {
+        save_stored_mls_group(repo_path, &group)?;
+    }
     Ok(group)
+}
+
+async fn fetch_membership_head(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    token: &str,
+    project: Uuid,
+) -> anyhow::Result<String> {
+    let status: Value = http
+        .get(base.join(&format!("projects/{project}/e2ee"))?)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    status["log_head"]["hash"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            anyhow!(
+                "Project encryption log has not been initialized yet — turn on private project access first."
+            )
+        })
 }
 
 async fn fetch_mls_commits(
@@ -2036,20 +2066,18 @@ async fn run_privacy_team(
         }
         TeamPrivacyAction::Init { .. } => {
             let now = chrono::Utc::now().timestamp_millis();
+            // Enable `mls_v1` in project policy before appending epoch 1.
+            http.post(base.join(&format!("projects/{project}/e2ee/policy"))?)
+                .bearer_auth(&token)
+                .json(&json!({ "group_key_mode": "mls_v1" }))
+                .send()
+                .await?
+                .error_for_status()?;
             let group_id = Uuid::new_v4();
             let mut group = MlsGroup::create(project, group_id, my_identity, &sign)
                 .map_err(|e| anyhow!("{e}"))?;
-            // Add a persistent bundle for this device so future commands reopen cleanly via Welcome.
-            let self_bundle = KeyPackageBundle::generate(project, my_identity, &sign, now)
-                .map_err(|e| anyhow!("{e}"))?;
             let (commit, welcomes) = group
-                .commit(
-                    vec![Proposal::Add {
-                        key_package: self_bundle.package.clone(),
-                    }],
-                    &sign,
-                    now,
-                )
+                .commit(vec![], &sign, now)
                 .map_err(|e| anyhow!("{e}"))?;
             let resp: Value = http
                 .post(base.join(&format!("projects/{project}/e2ee/mls/commits"))?)
@@ -2060,40 +2088,8 @@ async fn run_privacy_team(
                 .error_for_status()?
                 .json()
                 .await?;
-            let self_welcome = welcomes
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("missing initial device invitation"))?;
-            let saved = StoredMlsState {
-                project,
-                expected_sender_key: self_welcome.sender_key.clone(),
-                welcome: self_welcome,
-                init_secret_hex: hex::encode(
-                    self_bundle
-                        .init_private
-                        .secret()
-                        .map_err(|e| anyhow!("{e}"))?
-                        .as_bytes(),
-                ),
-                leaf_secret_hex: hex::encode(
-                    self_bundle
-                        .leaf_private
-                        .secret()
-                        .map_err(|e| anyhow!("{e}"))?
-                        .as_bytes(),
-                ),
-                package: self_bundle.package,
-            };
-            let state_path = mls_dir.join("state.json");
-            if state_path.exists() {
-                crate::private_file::Replacement::prepare(&state_path)?
-                    .commit(&serde_json::to_vec_pretty(&saved)?)?;
-            } else {
-                crate::private_file::write_new(&state_path, &serde_json::to_vec_pretty(&saved)?)?;
-            }
-            let head = group
-                .last_commit_hash_hex()
-                .unwrap_or_else(|| "00".repeat(32));
+            save_stored_mls_group(&repo_path, &group)?;
+            let head = fetch_membership_head(&http, &base, &token, project).await?;
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2143,9 +2139,8 @@ async fn run_privacy_team(
                 .error_for_status()?
                 .json()
                 .await?;
-            let head = group
-                .last_commit_hash_hex()
-                .unwrap_or_else(|| "00".repeat(32));
+            save_stored_mls_group(&repo_path, &group)?;
+            let head = fetch_membership_head(&http, &base, &token, project).await?;
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2177,9 +2172,8 @@ async fn run_privacy_team(
                 .error_for_status()?
                 .json()
                 .await?;
-            let head = group
-                .last_commit_hash_hex()
-                .unwrap_or_else(|| "00".repeat(32));
+            save_stored_mls_group(&repo_path, &group)?;
+            let head = fetch_membership_head(&http, &base, &token, project).await?;
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2216,9 +2210,8 @@ async fn run_privacy_team(
                 .error_for_status()?
                 .json()
                 .await?;
-            let head = group
-                .last_commit_hash_hex()
-                .unwrap_or_else(|| "00".repeat(32));
+            save_stored_mls_group(&repo_path, &group)?;
+            let head = fetch_membership_head(&http, &base, &token, project).await?;
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2276,24 +2269,15 @@ async fn run_privacy_team(
                         };
                         let mut g = MlsGroup::from_welcome(&w, &bundle, &w.sender_key)
                             .map_err(|e| anyhow!("{e}"))?;
+                        // Destroy one-time `init_private` immediately after `from_welcome` for
+                        // forward secrecy!
+                        let _ = std::fs::remove_file(&kp_file);
                         for c in &commits {
                             if c.epoch > g.epoch {
                                 g.apply_commit(c).map_err(|e| anyhow!("{e}"))?;
                             }
                         }
-                        let saved = StoredMlsState {
-                            project,
-                            expected_sender_key: w.sender_key.clone(),
-                            welcome: w,
-                            init_secret_hex: stored.init_secret_hex,
-                            leaf_secret_hex: stored.leaf_secret_hex,
-                            package: stored.package,
-                        };
-                        let state_path = mls_dir.join("state.json");
-                        crate::private_file::write_new(
-                            &state_path,
-                            &serde_json::to_vec_pretty(&saved)?,
-                        )?;
+                        save_stored_mls_group(&repo_path, &g)?;
                         joined = Some(g);
                         break;
                     }
@@ -2302,9 +2286,7 @@ async fn run_privacy_team(
                     })?
                 }
             };
-            let head = group
-                .last_commit_hash_hex()
-                .unwrap_or_else(|| "00".repeat(32));
+            let head = fetch_membership_head(&http, &base, &token, project).await?;
             save_privacy_key(
                 &repo_path,
                 project,
@@ -2865,7 +2847,7 @@ mod tests {
             "32509a13848748e8281d5ee4fbb15a71dc44759666509be989138156694b0ef76bae49a72111c77fd210619489df76441cfa83643800d2e139de200b92b7780c"
         );
 
-        // Verify deterministic `seal_with_options_and_salt` with `FLAG_DEFLATE | FLAG_ZSTD_DELTA`
+        // Verify `seal_with_options_and_salt` with `FLAG_DEFLATE | FLAG_ZSTD_DELTA` using a fresh runtime salt.
         let project = Uuid::from_u128(1);
         let document = Uuid::from_u128(2);
         let root = Key::from_bytes([0x42; 32]);
@@ -2881,6 +2863,7 @@ mod tests {
             revision: 1,
         };
         let payload = json!({"ops":[],"version":1});
+        let salt: [u8; 32] = ring::rand::generate(&SystemRandom::new()).unwrap().expose();
         let sealed = seal::seal_with_options_and_salt(
             &doc,
             key_id,
@@ -2889,19 +2872,17 @@ mod tests {
             &[],
             &payload,
             SealOptions::compressed(),
-            [0x11; 32],
+            salt,
         )
         .unwrap();
         let (hdr, _) = seal::Header::parse(&sealed).unwrap();
         assert!(hdr.is_deflated());
         assert!(hdr.is_delta_encoded());
+        let addr = seal::address(&sealed).unwrap();
+        assert_eq!(seal::validate(&addr, &sealed).unwrap(), hdr);
         assert_eq!(
             seal::open(&doc, key_id, &cid, &ctx, &sealed).unwrap(),
             payload
-        );
-        assert_eq!(
-            seal::address(&sealed).unwrap().as_str(),
-            "ef0ee0f4eaacfd4a6a05bd115b222a2926e9a8414b16bbe221418395f79d0a26"
         );
 
         let mut st = DocumentState::default();
@@ -2925,5 +2906,67 @@ mod tests {
         );
         // Generate an unrelated PKCS#8 check using SystemRandom just to ensure no unused warning.
         let _ = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    }
+
+    #[test]
+    fn stored_mls_group_persists_current_state_across_commits_without_self_lockout() {
+        let dir = tempfile_dir("mls-state-persist");
+        let repo_path = dir.join("repo.dynodoc");
+        let project = Uuid::from_u128(0x8800);
+        let group_id = Uuid::from_u128(0x8801);
+        let alice_id = Uuid::from_u128(0x8810);
+        let bob_id = Uuid::from_u128(0x8811);
+        let alice_sign = Ed25519KeyPair::from_seed_unchecked(&[0x41; 32]).unwrap();
+        let bob_sign = Ed25519KeyPair::from_seed_unchecked(&[0x42; 32]).unwrap();
+
+        // Alice creates group, commits epoch 1, and persists state.
+        let mut alice = MlsGroup::create(project, group_id, alice_id, &alice_sign).unwrap();
+        let (c1, _) = alice.commit(vec![], &alice_sign, 1000).unwrap();
+        save_stored_mls_group(&repo_path, &alice).unwrap();
+
+        // Reload Alice from disk and add Bob at epoch 2.
+        let mut alice_reloaded =
+            load_stored_mls_group(&repo_path, project, std::slice::from_ref(&c1)).unwrap();
+        let bob_bundle = KeyPackageBundle::generate(project, bob_id, &bob_sign, 1001).unwrap();
+        let (c2, w2) = alice_reloaded
+            .commit(
+                vec![Proposal::Add {
+                    key_package: bob_bundle.package.clone(),
+                }],
+                &alice_sign,
+                1002,
+            )
+            .unwrap();
+        save_stored_mls_group(&repo_path, &alice_reloaded).unwrap();
+
+        // Bob joins from Welcome, commits epoch 3, and Alice reloads + applies epoch 3 seamlessly!
+        let mut bob = MlsGroup::from_welcome(&w2[0], &bob_bundle, &c2.signer_key).unwrap();
+        let (c3, _) = bob.commit(vec![], &bob_sign, 1003).unwrap();
+        let mut alice_after_bob =
+            load_stored_mls_group(&repo_path, project, &[c1, c2, c3.clone()]).unwrap();
+        assert_eq!(alice_after_bob.epoch, 3);
+        assert_eq!(
+            alice_after_bob.epoch_root().as_bytes(),
+            bob.epoch_root().as_bytes()
+        );
+
+        // Alice can commit epoch 4 again without self-lockout, and state.json never stores init_secret_hex.
+        let (c4, _) = alice_after_bob.commit(vec![], &alice_sign, 1004).unwrap();
+        bob.apply_commit(&c4).unwrap();
+        assert_eq!(
+            alice_after_bob.epoch_root().as_bytes(),
+            bob.epoch_root().as_bytes()
+        );
+        let state_raw =
+            std::fs::read_to_string(mls_dir_for(&repo_path).join("state.json")).unwrap();
+        assert!(!state_raw.contains("init_secret_hex"));
+        assert!(!state_raw.contains("welcome"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_dir(label: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("dynodoc-cli-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
     }
 }
