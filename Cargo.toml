@@ -13,10 +13,10 @@ name = "dynodoc"
 path = "src/main.rs"
 
 [dependencies]
-engine-shared = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
-engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
-engine-agent = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
-engine-mcp = { git = "https://github.com/Vernesystems/dynodoc-engine", branch = "feat/zk-closed-loop-e2ee" }
+engine-shared = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.4.0" }
+engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.4.0" }
+engine-agent = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.4.0" }
+engine-mcp = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.4.0" }
 
 anyhow = "1"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }

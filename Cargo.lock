@@ -806,7 +806,7 @@ dependencies = [
 [[package]]
 name = "engine-agent"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?branch=feat%2Fzk-closed-loop-e2ee#57cfec17cf32e50c6e4279f6844afbb8f016dc0d"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?tag=engine-v0.4.0#75f946e31e5bc7ac1a15416a1e441d467536fbf0"
 dependencies = [
  "engine-core",
  "engine-shared",
@@ -821,7 +821,7 @@ dependencies = [
 [[package]]
 name = "engine-core"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?branch=feat%2Fzk-closed-loop-e2ee#57cfec17cf32e50c6e4279f6844afbb8f016dc0d"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?tag=engine-v0.4.0#75f946e31e5bc7ac1a15416a1e441d467536fbf0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -852,7 +852,7 @@ dependencies = [
 [[package]]
 name = "engine-mcp"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?branch=feat%2Fzk-closed-loop-e2ee#57cfec17cf32e50c6e4279f6844afbb8f016dc0d"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?tag=engine-v0.4.0#75f946e31e5bc7ac1a15416a1e441d467536fbf0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -864,7 +864,7 @@ dependencies = [
 [[package]]
 name = "engine-shared"
 version = "0.2.0"
-source = "git+https://github.com/Vernesystems/dynodoc-engine?branch=feat%2Fzk-closed-loop-e2ee#57cfec17cf32e50c6e4279f6844afbb8f016dc0d"
+source = "git+https://github.com/Vernesystems/dynodoc-engine?tag=engine-v0.4.0#75f946e31e5bc7ac1a15416a1e441d467536fbf0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
