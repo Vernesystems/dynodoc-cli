@@ -213,7 +213,7 @@ pub(super) async fn upload(
         dependencies.push((address, dependency));
     }
     let mut graph = Graph::new(repo, None);
-    for file in signed.commit.files.values() {
+    for (name, file) in &signed.commit.files {
         let selected = graph.state(file.document, &file.state).await?;
         let mut missing = BTreeSet::new();
         for page in selected.chunks(256) {
@@ -227,7 +227,16 @@ pub(super) async fn upload(
                         "staging/objects/missing",
                         json!({"document":file.document,"addresses":page}),
                     )
-                    .await?,
+                    .await
+                    .map_err(|error| {
+                        if error.to_string().contains("remote HTTP 404 ") {
+                            error.context(format!(
+                                "\"{name}\" is not in the project on the website yet. This tool can only send changes to documents that are already there. Add the file to the project on the website, then get the project again with `dynodoc clone`"
+                            ))
+                        } else {
+                            error
+                        }
+                    })?,
             )?;
             ensure!(
                 result.missing.len() <= page.len()

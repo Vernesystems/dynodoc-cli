@@ -62,14 +62,14 @@ fn repo_init_and_subdirectory_discovery_without_flags() {
     std::fs::create_dir_all(&nested).unwrap();
 
     // Bare `dynodoc init` creates .dynodoc/repo.sqlite and generates a valid non-nil project UUID.
-    let init1 = json_stdout(&cli(&root, &["init"], &[]));
+    let init1 = json_stdout(&cli(&root, &["init", "--json"], &[]));
     let project_id = init1["project"].as_str().unwrap().to_string();
     let parsed = uuid::Uuid::parse_str(&project_id).unwrap();
     assert!(!parsed.is_nil());
     assert!(root.join(".dynodoc/repo.sqlite").is_file());
 
     // Re-running `dynodoc init` is idempotent and returns the same project UUID.
-    let init2 = json_stdout(&cli(&root, &["init"], &[]));
+    let init2 = json_stdout(&cli(&root, &["init", "--json"], &[]));
     assert_eq!(init2["project"].as_str(), Some(project_id.as_str()));
 
     // `dynodoc status` works without flags from a nested directory.
@@ -80,10 +80,10 @@ fn repo_init_and_subdirectory_discovery_without_flags() {
     let storage = json_stdout(&cli(&nested, &["repo", "storage"], &[]));
     assert_eq!(storage["commits_used"], 0);
 
-    let branches = json_stdout(&cli(&nested, &["branch"], &[]));
+    let branches = json_stdout(&cli(&nested, &["branch", "--json"], &[]));
     assert_eq!(branches["branches"].as_array().unwrap().len(), 0);
 
-    let head = json_stdout(&cli(&nested, &["branch", "main"], &[]));
+    let head = json_stdout(&cli(&nested, &["branch", "main", "--json"], &[]));
     assert_eq!(head, serde_json::Value::Null);
 
     // Explicit wrong --project still fails with a mismatch error (both before and after subcommand).
@@ -166,7 +166,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     let nested = root.join("sub");
     std::fs::create_dir_all(&nested).unwrap();
 
-    let init = json_stdout(&cli(&root, &["init"], &[]));
+    let init = json_stdout(&cli(&root, &["init", "--json"], &[]));
     let project = init["project"].as_str().unwrap().to_string();
 
     let key = root.join("author.der");
@@ -275,7 +275,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     ));
 
     // `dynodoc branch` lists both branches in deterministic order.
-    let branches = json_stdout(&cli(&nested, &["branch"], &[]));
+    let branches = json_stdout(&cli(&nested, &["branch", "--json"], &[]));
     let list = branches["branches"].as_array().unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["branch"], "feature");
@@ -284,10 +284,10 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     assert_eq!(list[1]["commit"], c0_addr);
 
     // `dynodoc branch main`, `dynodoc show main`, `dynodoc log`, and `dynodoc diff` work at top level.
-    let main_head = json_stdout(&cli(&nested, &["branch", "main"], &[]));
+    let main_head = json_stdout(&cli(&nested, &["branch", "main", "--json"], &[]));
     assert_eq!(main_head["commit"], c0_addr);
 
-    let shown = json_stdout(&cli(&nested, &["show", "main"], &[]));
+    let shown = json_stdout(&cli(&nested, &["show", "main", "--json"], &[]));
     assert_eq!(shown["commit"]["message"], "Initial commit");
     assert_eq!(shown["address"], c0_addr);
 
@@ -316,6 +316,7 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
             "clean",
             "-m",
             "Merge feature into main",
+            "--json",
         ],
         &[("DYNODOC_KEY", key_str)],
     ));
@@ -378,6 +379,28 @@ fn branch_ref_resolution_dynodoc_key_and_default_timestamp() {
     let rem_shown = json_stdout(&cli(&nested, &["remote", "show", "--json"], &[]));
     assert_eq!(rem_shown["authority"], auth_id);
     json_stdout(&cli(&nested, &["remote", "remove", "--json"], &[]));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn diff_without_versions_shows_edits_to_files() {
+    let root = scratch("edited-diff");
+    std::fs::create_dir_all(&root).unwrap();
+    json_stdout(&cli(&root, &["init", "--json"], &[]));
+    std::fs::write(root.join("letter.md"), "Hello\n\nSee you Friday.\n").unwrap();
+    json_stdout(&cli(&root, &["add", "letter.md", "--json"], &[]));
+
+    let same = cli(&root, &["diff"], &[]);
+    assert!(same.status.success());
+    assert!(String::from_utf8_lossy(&same.stdout).contains("Nothing has changed"));
+
+    std::fs::write(root.join("letter.md"), "Hello\n\nSee you Monday.\n").unwrap();
+    let edited = json_stdout(&cli(&root, &["diff", "--json"], &[]));
+    assert_eq!(edited["edited"][0]["path"], "letter.md");
+    let changes = edited["edited"][0]["changes"].as_str().unwrap();
+    assert!(changes.contains("- See you Friday.") && changes.contains("+ See you Monday."));
+    assert!(!changes.contains("Hello\n+"), "{changes}");
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -355,6 +355,32 @@ pub async fn run_with_options(
     _quiet: bool,
     json_output: bool,
 ) -> anyhow::Result<()> {
+    run_reporting(options, json_output, true).await
+}
+
+/// `report: false` is for `dynodoc clone`, which prints one result and writes the files itself.
+/// What a push did. The project's shared history and the documents on the website are separate
+/// records, so say where the change went and how to change the document itself.
+fn pushed_words(ui: &crate::ui::Ui, count: usize, branch: &str, short: &str) -> String {
+    format!(
+        "{}\n{}",
+        ui.ok(&format!(
+            "Pushed {count} commit{} on '{branch}' -> {}",
+            if count == 1 { "" } else { "s" },
+            ui.bold(short)
+        )),
+        ui.info(
+            "This went to the project's shared history. The document on the website stays as it is; \
+             to change that one, open the project there and choose Upload an edited copy."
+        )
+    )
+}
+
+pub(crate) async fn run_reporting(
+    options: Options,
+    json_output: bool,
+    report: bool,
+) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("reading current working directory")?;
     let cfg = crate::config::Config::load_for(&cwd)?;
 
@@ -431,6 +457,8 @@ pub async fn run_with_options(
     // Open the repository first so the journal refuses aliases to it, even on first use.
     let repo = LocalRepository::open(&repo_path, resolved_project).await?;
     let journal = ReceiptJournal::open(&journal_path).await?;
+    let updates_files = report && matches!(options.action, None | Some(Action::Pull { .. }));
+    let (_, files_before) = crate::stage::head_files_for_branch(&repo, &branch).await?;
     let result: anyhow::Result<SyncOutput> = async {
         if matches!(options.action, Some(Action::Tracking)) {
             return Ok(SyncOutput::Json(serde_json::to_value(
@@ -586,6 +614,18 @@ pub async fn run_with_options(
                 let level = assurance(transparency_policy.as_deref(), require_level, &client, &journal, &scope, &receipt, true).await?;
                 let count = transfer::fetch(&repo, &client, &receipt.receipt.head.commit).await?;
                 track(&client, &journal, &scope, receipt.clone()).await?;
+                if !json_output {
+                    let ui = crate::ui::Ui::stdout();
+                    let mut text = ui.ok(&match count {
+                        0 => "Nothing new from the team.".to_owned(),
+                        1 => "Downloaded 1 new version. Your files were not changed.".to_owned(),
+                        n => format!("Downloaded {n} new versions. Your files were not changed."),
+                    });
+                    if count > 0 {
+                        text.push_str(&format!("\n  {}", ui.next_step("dynodoc sync")));
+                    }
+                    return Ok(SyncOutput::Text(text));
+                }
                 Ok(SyncOutput::Json(json!({"head":receipt.receipt.head,"new_commits":count,"local_branches_changed":false,"transparency":level})))
             }
             Action::Horizons => Ok(SyncOutput::Json(
@@ -620,7 +660,7 @@ pub async fn run_with_options(
                     proof(&client, &journal, &scope, &receipt).await?;
                     assurance(transparency_policy.as_deref(), require_level, &client, &journal, &scope, &receipt, true).await?;
                 }
-                Ok(SyncOutput::Json(pull(
+                let pulled = pull(
                     &repo,
                     &client,
                     &journal,
@@ -628,7 +668,17 @@ pub async fn run_with_options(
                     &local_branch,
                     expected.as_ref(),
                 )
-                .await?))
+                .await?;
+                if json_output {
+                    return Ok(SyncOutput::Json(pulled));
+                }
+                Ok(SyncOutput::Text(crate::ui::Ui::stdout().ok(
+                    if pulled["local_branch_changed"] == true {
+                        "You now have the latest version from the team."
+                    } else {
+                        "You already have the latest version from the team."
+                    },
+                )))
             }
             Action::AuthorityProof { out } => {
                 Ok(SyncOutput::Json(authority_proof(&client, &journal, &scope, &out).await?))
@@ -650,11 +700,48 @@ pub async fn run_with_options(
         }
     }
     .await;
+    let written = if updates_files && result.is_ok() {
+        write_updates(&repo, &repo_path, &branch, &files_before).await
+    } else {
+        Ok(Vec::new())
+    };
     journal.close().await;
     repo.close().await;
     let output: SyncOutput = result?;
-    println!("{output}");
+    if report {
+        println!("{output}");
+        let written = written?;
+        if !json_output {
+            let ui = crate::ui::Ui::stdout();
+            for note in written {
+                println!("{}", ui.info(&note));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Put documents that arrived with this sync into the project folder, and say what happened.
+async fn write_updates(
+    repo: &LocalRepository,
+    repo_path: &Path,
+    branch: &str,
+    before: &std::collections::BTreeMap<String, engine_core::repository::FileEntry>,
+) -> anyhow::Result<Vec<String>> {
+    let (_, now) = crate::stage::head_files_for_branch(repo, branch).await?;
+    if &now == before {
+        return Ok(Vec::new());
+    }
+    let changed = now
+        .into_iter()
+        .filter(|(path, entry)| before.get(path) != Some(entry))
+        .collect();
+    let folder = crate::stage::project_folder(repo_path);
+    Ok(
+        crate::content::write_documents(repo, &folder, before, &changed)
+            .await?
+            .notes(),
+    )
 }
 
 /// Run one-command everyday sync without writing to stdout (used by the interactive TUI).
@@ -712,6 +799,7 @@ pub(crate) async fn run_everyday_sync_summary(
     };
     let repo = LocalRepository::open(&repo_path, resolved_project).await?;
     let journal = ReceiptJournal::open(&journal_path).await?;
+    let (_, files_before) = crate::stage::head_files_for_branch(&repo, &scope.branch).await?;
     let res = everyday_sync(
         &options,
         &repo,
@@ -725,10 +813,15 @@ pub(crate) async fn run_everyday_sync_summary(
         false,
     )
     .await;
+    let written = match &res {
+        Ok(_) => write_updates(&repo, &repo_path, &scope.branch, &files_before).await,
+        Err(_) => Ok(Vec::new()),
+    };
     journal.close().await;
     repo.close().await;
-    let out = res?;
-    Ok(crate::ui::strip_ansi(&out.to_string()))
+    let mut lines = vec![crate::ui::strip_ansi(&res?.to_string())];
+    lines.extend(written?);
+    Ok(lines.join(" "))
 }
 
 /// One-command everyday sync (`dynodoc sync`): pulls remote updates if the remote branch exists
@@ -857,12 +950,12 @@ async fn everyday_sync(
                     "remote_head": pushed["head"],
                 })))
             } else {
-                Ok(SyncOutput::Text(ui.ok(&format!(
-                    "Pushed {count} commit{} on '{}' -> {}",
-                    if count == 1 { "" } else { "s" },
-                    scope.branch,
-                    ui.bold(short)
-                ))))
+                Ok(SyncOutput::Text(pushed_words(
+                    &ui,
+                    count,
+                    &scope.branch,
+                    short,
+                )))
             }
         }
         (Some(local), Some(receipt)) => {
@@ -959,12 +1052,12 @@ async fn everyday_sync(
                         "remote_head": pushed["head"],
                     })))
                 } else {
-                    Ok(SyncOutput::Text(ui.ok(&format!(
-                        "Pushed {count} commit{} on '{}' -> {}",
-                        if count == 1 { "" } else { "s" },
-                        scope.branch,
-                        ui.bold(short)
-                    ))))
+                    Ok(SyncOutput::Text(pushed_words(
+                        &ui,
+                        count,
+                        &scope.branch,
+                        short,
+                    )))
                 }
             } else {
                 let local_hex = local.commit.as_str();

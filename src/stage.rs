@@ -162,7 +162,7 @@ fn build_paragraph_state(title: &str, paragraphs: Vec<Paragraph>) -> (DocumentSt
                 id,
                 parent_id: Some(root_id.clone()),
                 node_type: "item".to_owned(),
-                pos: format!("{i:08}"),
+                pos: format!("{:08}", i + 1),
                 current_fields: json!({ "label": label, "content": content }),
                 var_name: None,
                 deleted: false,
@@ -176,6 +176,77 @@ fn build_paragraph_state(title: &str, paragraphs: Vec<Paragraph>) -> (DocumentSt
         },
         count,
     )
+}
+
+/// Separates the cells of a row until the row becomes a block.
+const CELL: &str = "\u{1f}";
+
+/// Sheets of rows, as the web spreadsheet stores them: a section per sheet, a cell per column.
+/// `sheet` names the only sheet of a file that has no sheet names of its own.
+fn build_sheet_state(
+    title: &str,
+    sheet: Option<&str>,
+    rows: Vec<Paragraph>,
+) -> (DocumentState, usize) {
+    let (mut state, _) = build_paragraph_state(title, Vec::new());
+    let root_id = state
+        .nodes
+        .values()
+        .find(|n| n.parent_id.is_none())
+        .map(|n| n.id.clone());
+    state.nodes.retain(|_, n| n.parent_id.is_none());
+    let mut sheets: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    if let Some(name) = sheet {
+        sheets.push((name.to_owned(), Vec::new()));
+    }
+    for row in rows {
+        if sheet.is_none() && row.level > 0 {
+            sheets.push((row.text, Vec::new()));
+            continue;
+        }
+        if sheets.is_empty() {
+            sheets.push(("Sheet 1".to_owned(), Vec::new()));
+        }
+        if let Some((_, rows)) = sheets.last_mut() {
+            rows.push(row.text.split(CELL).map(str::to_owned).collect());
+        }
+    }
+    let mut count = 0;
+    let mut add = |parent: Option<NodeId>, node_type: &str, index: usize, fields| {
+        let id = NodeId(ulid::Ulid::generate().to_string());
+        state.nodes.insert(
+            id.clone(),
+            MaterializedNode {
+                id: id.clone(),
+                parent_id: parent,
+                node_type: node_type.to_owned(),
+                pos: format!("{:08}", index + 1),
+                current_fields: fields,
+                var_name: None,
+                deleted: false,
+            },
+        );
+        id
+    };
+    for (i, (name, rows)) in sheets.into_iter().enumerate() {
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(12);
+        let section = add(
+            root_id.clone(),
+            "section",
+            i,
+            json!({ "label": name, "kind": "sheet", "columns": columns }),
+        );
+        for (j, row) in rows.into_iter().enumerate() {
+            let fields: serde_json::Map<String, serde_json::Value> = row
+                .into_iter()
+                .enumerate()
+                .map(|(c, cell)| (format!("cell_{c}"), json!(cell)))
+                .collect();
+            add(Some(section.clone()), "item", j, fields.into());
+            count += 1;
+        }
+    }
+    (state, count)
 }
 
 async fn read_docx_paragraphs(bytes: &[u8]) -> anyhow::Result<Vec<Paragraph>> {
@@ -451,7 +522,7 @@ async fn read_ods_paragraphs(bytes: &[u8]) -> anyhow::Result<Vec<Paragraph>> {
                     }
                     if row_cells.iter().any(|c| !c.is_empty()) {
                         out.push(Paragraph {
-                            text: row_cells.join(" | "),
+                            text: row_cells.join(CELL),
                             level: 0,
                         });
                     }
@@ -646,7 +717,7 @@ async fn read_xlsx_paragraphs(bytes: &[u8]) -> anyhow::Result<Vec<Paragraph>> {
                         }
                         if row_cells.iter().any(|c| !c.is_empty()) {
                             out.push(Paragraph {
-                                text: row_cells.join(" | "),
+                                text: row_cells.join(CELL),
                                 level: 0,
                             });
                         }
@@ -933,10 +1004,9 @@ fn parse_delimited_paragraphs(raw: &str, delimiter: char) -> Vec<Paragraph> {
     }
 
     rows.into_iter()
-        .enumerate()
-        .map(|(i, cols)| Paragraph {
-            text: cols.join(" | "),
-            level: if i == 0 { 2 } else { 0 },
+        .map(|cols| Paragraph {
+            text: cols.join(CELL),
+            level: 0,
         })
         .collect()
 }
@@ -1122,7 +1192,7 @@ pub async fn read_file_to_state(
         }
         "ods" => {
             let paragraphs = read_ods_paragraphs(&bytes).await?;
-            let (state, count) = build_paragraph_state(&title, paragraphs);
+            let (state, count) = build_sheet_state(&title, None, paragraphs);
             return Ok((state, "spreadsheet".to_owned(), count, meta.len()));
         }
         "odp" => {
@@ -1132,7 +1202,7 @@ pub async fn read_file_to_state(
         }
         "xlsx" => {
             let paragraphs = read_xlsx_paragraphs(&bytes).await?;
-            let (state, count) = build_paragraph_state(&title, paragraphs);
+            let (state, count) = build_sheet_state(&title, None, paragraphs);
             return Ok((state, "spreadsheet".to_owned(), count, meta.len()));
         }
         "pptx" => {
@@ -1177,7 +1247,11 @@ pub async fn read_file_to_state(
             "document",
         ),
     };
-    let (state, count) = build_paragraph_state(&title, paragraphs);
+    let (state, count) = if kind == "spreadsheet" {
+        build_sheet_state(&title, Some("Sheet 1"), paragraphs)
+    } else {
+        build_paragraph_state(&title, paragraphs)
+    };
     Ok((state, kind.to_owned(), count, meta.len()))
 }
 
@@ -1203,7 +1277,7 @@ async fn resolve_existing_repo(
     Ok((repo_path, project, cwd))
 }
 
-async fn head_files_for_branch(
+pub(crate) async fn head_files_for_branch(
     repo: &LocalRepository,
     branch: &str,
 ) -> anyhow::Result<(Option<Address>, BTreeMap<String, FileEntry>)> {
@@ -1335,6 +1409,84 @@ pub async fn run_add(
     Ok(())
 }
 
+fn branch_for(cwd: &Path) -> anyhow::Result<String> {
+    let cfg = crate::config::Config::load_for(cwd)?;
+    Ok(std::env::var("DYNODOC_BRANCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or(cfg.branch)
+        .unwrap_or_else(|| "main".to_owned()))
+}
+
+/// The branch everyday commands work on when none is named.
+pub(crate) fn current_branch() -> anyhow::Result<String> {
+    branch_for(&std::env::current_dir()?)
+}
+
+/// `dynodoc diff` without versions: what changed in the files since they were added or committed.
+pub(crate) async fn run_edited_diff(
+    repo_opt: Option<PathBuf>,
+    project_opt: Option<Uuid>,
+    only: Option<String>,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let (repo_path, project, cwd) = resolve_existing_repo(repo_opt, project_opt).await?;
+    let repo = LocalRepository::open_read_only(&repo_path, project).await?;
+    let branch = branch_for(&cwd)?;
+    let (_, mut files) = head_files_for_branch(&repo, &branch).await?;
+    for (path, entry) in load_stage(&repo_path)?.entries {
+        files.insert(
+            path,
+            FileEntry {
+                document: entry.document,
+                state: entry.state,
+            },
+        );
+    }
+    if let Some(path) = &only {
+        anyhow::ensure!(
+            files.contains_key(path),
+            "{path} has not been added yet; run `dynodoc add {path}`"
+        );
+    }
+    let mut edited = edited_files(&repo, &repo_path, &branch).await?;
+    edited.retain(|path| only.as_ref().is_none_or(|only| only == path));
+    let folder = project_folder(&repo_path);
+    let ui = crate::ui::Ui::stdout();
+    let mut found = Vec::new();
+    for path in edited {
+        let entry = &files[&path];
+        let saved = repo.read_state(entry.document, &entry.state).await?;
+        let (read, _, _, _) = read_file_to_state(&folder.join(&path))
+            .await
+            .with_context(|| format!("cannot read {path}"))?;
+        let now = crate::content::carry_over(&saved, read);
+        let report = engine_core::repository::historical_diff::diff_states(
+            &entry.state,
+            &path,
+            entry,
+            &saved,
+            &entry.state,
+            &path,
+            entry,
+            &now,
+        )
+        .map_err(|e| anyhow::anyhow!("cannot compare {path}: {e}"))?;
+        let changes = crate::content::readable_diff(&report.unified_diff);
+        if !json_output {
+            println!("{path}\n{}", ui.colorize_diff(&changes));
+        }
+        found.push(serde_json::json!({ "path": path, "changes": changes }));
+    }
+    repo.close().await;
+    if json_output {
+        println!("{}", serde_json::json!({ "edited": found }));
+    } else if found.is_empty() {
+        println!("{}", ui.info("Nothing has changed in your files."));
+    }
+    Ok(())
+}
+
 async fn stage_paths_into(
     repo_path: &Path,
     project: Uuid,
@@ -1342,12 +1494,7 @@ async fn stage_paths_into(
     paths: Vec<PathBuf>,
     index: &mut StageIndex,
 ) -> anyhow::Result<Vec<(String, StagedFile)>> {
-    let cfg = crate::config::Config::load_for(cwd)?;
-    let branch = std::env::var("DYNODOC_BRANCH")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or(cfg.branch)
-        .unwrap_or_else(|| "main".to_owned());
+    let branch = branch_for(cwd)?;
     let repo = LocalRepository::open(repo_path, project).await?;
     let (_head_addr, head_files) = head_files_for_branch(&repo, &branch).await?;
     let mut added = Vec::new();
@@ -1355,12 +1502,21 @@ async fn stage_paths_into(
     for p in paths {
         let key = normalize_repo_path(&p, cwd)?;
         let (state, kind, blocks, size_bytes) = read_file_to_state(&p).await?;
-        let document = index
+        // Edits are recorded against what is already saved, so untouched paragraphs stay the same.
+        let saved = index
             .entries
             .get(&key)
-            .map(|e| e.document)
-            .or_else(|| head_files.get(&key).map(|f| f.document))
-            .unwrap_or_else(|| DocumentId(Uuid::new_v4()));
+            .map(|e| (e.document, e.state.clone()))
+            .or_else(|| head_files.get(&key).map(|f| (f.document, f.state.clone())));
+        let document = saved
+            .as_ref()
+            .map_or_else(|| DocumentId(Uuid::new_v4()), |(document, _)| *document);
+        let state = match &saved {
+            Some((document, address)) if kind != "state-json" => {
+                crate::content::carry_over(&repo.read_state(*document, address).await?, state)
+            }
+            _ => state,
+        };
         let (addr, _stats) = repo.write_state(document, &state).await?;
         let entry = StagedFile {
             document,
@@ -1375,6 +1531,62 @@ async fn stage_paths_into(
     repo.close().await;
     save_stage(repo_path, index)?;
     Ok(added)
+}
+
+/// The project folder: the one holding `.dynodoc`, or the repository file's own folder.
+pub(crate) fn project_folder(repo_path: &Path) -> PathBuf {
+    let parent = |p: &Path| {
+        p.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    let folder = parent(repo_path);
+    if folder.file_name().is_some_and(|n| n == ".dynodoc") {
+        parent(&folder)
+    } else {
+        folder
+    }
+}
+
+/// Files on disk whose words differ from what is staged or saved.
+pub(crate) async fn edited_files(
+    repo: &LocalRepository,
+    repo_path: &Path,
+    branch: &str,
+) -> anyhow::Result<Vec<String>> {
+    let folder = project_folder(repo_path);
+    let (_, mut files) = head_files_for_branch(repo, branch).await?;
+    for (path, entry) in load_stage(repo_path)?.entries {
+        files.insert(
+            path,
+            FileEntry {
+                document: entry.document,
+                state: entry.state,
+            },
+        );
+    }
+    let mut edited = Vec::new();
+    for (path, entry) in files {
+        let file = folder.join(&path);
+        if normalize_repo_path(Path::new(&path), &folder).ok().as_ref() != Some(&path)
+            || !file.is_file()
+        {
+            continue;
+        }
+        // A file that cannot be read (open elsewhere, damaged) is worth a look too.
+        let same = match read_file_to_state(&file).await {
+            Ok((read, _, _, _)) => {
+                let saved = repo.read_state(entry.document, &entry.state).await?;
+                crate::content::carry_over(&saved, read) == saved
+            }
+            Err(_) => false,
+        };
+        if !same {
+            edited.push(path);
+        }
+    }
+    Ok(edited)
 }
 
 /// Stage files without printing to stdout (used by the interactive TUI).
@@ -1670,7 +1882,7 @@ pub async fn run_clone(
     if remote_has_authority {
         let prev = std::env::current_dir()?;
         std::env::set_current_dir(&target_dir)?;
-        let pull_res = crate::sync::run_with_options(
+        let pull_res = crate::sync::run_reporting(
             crate::sync::Options {
                 repo: Some(repo_path.clone()),
                 project: Some(project),
@@ -1690,11 +1902,11 @@ pub async fn run_clone(
                     expected_generation: None,
                 }),
             },
-            quiet_output,
             json_output,
+            false,
         )
         .await;
-        let _ = std::env::set_current_dir(prev);
+        std::env::set_current_dir(prev)?;
         match pull_res {
             Ok(()) => pulled = true,
             Err(e) => {
@@ -1711,10 +1923,20 @@ pub async fn run_clone(
         }
     }
 
+    let branch_name = branch
+        .or(updated_cfg.branch.clone())
+        .unwrap_or_else(|| "main".to_owned());
+    let repo = LocalRepository::open(&repo_path, project).await?;
+    let (_, files) = head_files_for_branch(&repo, &branch_name).await?;
+    let written =
+        crate::content::write_documents(&repo, &target_dir, &BTreeMap::new(), &files).await?;
+    repo.close().await;
+
     if json_output {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
+                "documents": written.new,
                 "dir": target_dir,
                 "repo": repo_path,
                 "project": project,
@@ -1740,14 +1962,18 @@ pub async fn run_clone(
                     ("project", project.to_string()),
                     ("server", url.clone()),
                     ("pulled", if pulled { "yes".into() } else { "no".into() }),
+                    ("documents", written.new.len().to_string()),
                 ]
             )
         );
+        for line in written.notes() {
+            println!("{}", ui.info(&line));
+        }
         if !remote_has_authority {
             println!(
                 "{}",
                 ui.warn(
-                    "This server has no signed receipt authority yet; `dynodoc api` and `dynodoc mcp` work now while signed history `pull`/`push` activates once enabled."
+                    "This server is not set up for sending and receiving files with this tool yet, so nothing was downloaded. Ask the person who runs it to turn on history sync (`engine-admin install-ref-authority`), then run `dynodoc login` again. Until then, use the website."
                 )
             );
         }
@@ -1853,6 +2079,71 @@ mod tests {
         zw.finish().await.unwrap().0
     }
 
+    fn rows(state: &DocumentState) -> Vec<String> {
+        let mut items: Vec<_> = state
+            .nodes
+            .values()
+            .filter(|n| n.node_type == "item")
+            .collect();
+        items.sort_by(|a, b| a.pos.cmp(&b.pos));
+        items
+            .into_iter()
+            .map(|n| crate::content::block_text(&n.current_fields))
+            .collect()
+    }
+
+    /// Adding an edited file again records only the edit, and written files read back unchanged.
+    #[tokio::test]
+    async fn adding_a_file_again_keeps_untouched_blocks() {
+        let dir = std::env::temp_dir().join(format!("dynodoc-again-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, first, second) in [
+            (
+                "notes.md",
+                "# Plan\n\nOne.\n\nTwo.\n\nThree.\n",
+                "# Plan\n\nOne.\n\nNew.\n\nTwo, edited.\n\nThree.\n",
+            ),
+            (
+                "budget.csv",
+                "Item,Cost\nPens,4\nPaper,9\n",
+                "Item,Cost\nPens,5\nInk,2\nPaper,9\n",
+            ),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, first).unwrap();
+            let (saved, ..) = read_file_to_state(&file).await.unwrap();
+            let (again, ..) = read_file_to_state(&file).await.unwrap();
+            assert_eq!(crate::content::carry_over(&saved, again), saved, "{name}");
+
+            std::fs::write(&file, second).unwrap();
+            let (read, ..) = read_file_to_state(&file).await.unwrap();
+            let expected = rows(&read);
+            let merged = crate::content::carry_over(&saved, read);
+            assert_eq!(rows(&merged), expected, "{name}");
+            let changed = merged
+                .nodes
+                .iter()
+                .filter(|(id, node)| saved.nodes.get(*id) != Some(node))
+                .count();
+            assert_eq!(changed, 2, "{name}: one edited block and one new block");
+
+            for ending in ["docx", "md", "txt", "csv", "tsv"] {
+                if name.ends_with(".csv") != matches!(ending, "csv" | "tsv") {
+                    continue;
+                }
+                let out = dir.join(format!("copy.{ending}"));
+                let bytes = crate::content::file_bytes(&out.to_string_lossy(), &merged)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                std::fs::write(&out, bytes).unwrap();
+                let (copy, ..) = read_file_to_state(&out).await.unwrap();
+                assert_eq!(rows(&copy), expected, "{name} as {ending}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn state_labels(state: &DocumentState) -> Vec<String> {
         let mut items: Vec<_> = state
             .nodes
@@ -1893,7 +2184,7 @@ mod tests {
         assert_eq!(kind, "spreadsheet");
         assert_eq!(blocks, 3);
         assert_eq!(
-            state_labels(&st),
+            rows(&st),
             ["Item | Amount", "Widgets, Large | 42", "Sprockets | 18"]
         );
 
@@ -1903,7 +2194,7 @@ mod tests {
         let (st, kind, blocks, _) = read_file_to_state(&tsv).await.unwrap();
         assert_eq!(kind, "spreadsheet");
         assert_eq!(blocks, 2);
-        assert_eq!(state_labels(&st), ["Metric | Value", "Latency | 12ms"]);
+        assert_eq!(rows(&st), ["Metric | Value", "Latency | 12ms"]);
 
         // HTML (skips script/style/comments, decodes entities)
         let html = dir.join("spec.html");
@@ -1932,8 +2223,8 @@ mod tests {
         std::fs::write(&ods, zip_bytes(&[("content.xml", ods_xml)]).await).unwrap();
         let (st, kind, blocks, _) = read_file_to_state(&ods).await.unwrap();
         assert_eq!(kind, "spreadsheet");
-        assert_eq!(blocks, 2);
-        assert_eq!(state_labels(&st), ["Q1", "North | 100"]);
+        assert_eq!(blocks, 1);
+        assert_eq!(rows(&st), ["North | 100"]);
 
         // ODP
         let odp = dir.join("deck.odp");
@@ -1962,11 +2253,12 @@ mod tests {
         .unwrap();
         let (st, kind, blocks, _) = read_file_to_state(&xlsx).await.unwrap();
         assert_eq!(kind, "spreadsheet");
-        assert_eq!(blocks, 3);
-        assert_eq!(
-            state_labels(&st),
-            ["Summary", "Region | Sales", "EMEA | 500"]
-        );
+        assert_eq!(blocks, 2);
+        assert_eq!(rows(&st), ["Region | Sales", "EMEA | 500"]);
+        assert!(st
+            .nodes
+            .values()
+            .any(|n| n.node_type == "section" && n.current_fields["label"] == "Summary"));
 
         // PPTX
         let pptx = dir.join("pitch.pptx");

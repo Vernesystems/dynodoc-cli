@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[derive(Subcommand)]
 pub enum ConfigAction {
     /// Show resolved configuration and where each setting came from.
+    #[command(visible_alias = "list")]
     Show,
     /// Save a configuration setting (`repo`, `project`, `remote`, `journal`, `branch`, `key`, `agent_key`).
     Set {

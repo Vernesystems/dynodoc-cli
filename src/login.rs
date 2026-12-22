@@ -421,7 +421,7 @@ pub async fn run(options: Options, json_output: bool) -> anyhow::Result<()> {
     // authority yet gets an empty key, which history sync refuses with an explanation.
     if started.authority_public_key.is_none() {
         eprintln!(
-            "Note: this server has no receipt authority installed yet. Sign-in and MCP work; history sync (push, pull, fetch) waits until its operator installs one."
+            "Note: this server is not set up for sending and receiving files with this tool yet, so `dynodoc sync` will not work. Ask the person who runs it to turn on history sync (`engine-admin install-ref-authority`), then sign in again. Signing in and AI tools work now."
         );
     }
     let remote = Remote {
