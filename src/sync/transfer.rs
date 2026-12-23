@@ -38,6 +38,30 @@ impl<'a> Graph<'a> {
         .await?;
         Ok(std::mem::take(&mut self.seen).into_iter().collect())
     }
+    async fn sealed_state(
+        &mut self,
+        document: DocumentId,
+        root: &Address,
+    ) -> anyhow::Result<Vec<Address>> {
+        self.seen.clear();
+        engine_core::e2ee::state::traverse(self, document, root, GRAPH_OBJECTS).await?;
+        Ok(std::mem::take(&mut self.seen).into_iter().collect())
+    }
+    async fn zk_delta_object(
+        &mut self,
+        document: DocumentId,
+        delta_addr: &Address,
+    ) -> anyhow::Result<Vec<Address>> {
+        self.seen.clear();
+        let bytes = self.read(document, delta_addr).await?;
+        let header = engine_core::e2ee::seal::validate(delta_addr, &bytes)
+            .map_err(|e| anyhow!("invalid encrypted change object: {e}"))?;
+        ensure!(
+            header.kind == engine_core::e2ee::seal::Kind::Delta,
+            "expected encrypted change delta object"
+        );
+        Ok(std::mem::take(&mut self.seen).into_iter().collect())
+    }
     async fn read(&mut self, document: DocumentId, address: &Address) -> anyhow::Result<Vec<u8>> {
         ensure!(
             self.objects < GRAPH_OBJECTS,
@@ -145,10 +169,22 @@ pub(super) async fn fetch(
                 .remove(&address)
                 .ok_or_else(|| anyhow!("missing pending commit"))?;
             let mut graph = Graph::new(repo, Some((client, &address)));
-            for file in signed.commit.files.values() {
-                graph.state(file.document, &file.state).await?;
+            if signed.commit.zk_delta.is_some() {
+                for file in signed.commit.files.values() {
+                    graph.zk_delta_object(file.document, &file.state).await?;
+                }
+                repo.store_zk_delta_commit(&signed).await?;
+            } else if signed.commit.sealed.is_some() {
+                for file in signed.commit.files.values() {
+                    graph.sealed_state(file.document, &file.state).await?;
+                }
+                repo.import_commit(&signed).await?;
+            } else {
+                for file in signed.commit.files.values() {
+                    graph.state(file.document, &file.state).await?;
+                }
+                repo.import_commit(&signed).await?;
             }
-            repo.import_commit(&signed).await?;
             count += 1;
             if show_progress && last_tick.elapsed() >= std::time::Duration::from_millis(200) {
                 let _ = write!(std::io::stderr(), "\rFetched {count} commit(s)...");
@@ -168,7 +204,11 @@ pub(super) async fn fetch(
             Ok(signed) => {
                 // Revalidate the requested head's graphs even on an exact retry.
                 if &address == candidate {
-                    repo.import_commit(&signed).await?;
+                    if signed.commit.zk_delta.is_some() {
+                        repo.store_zk_delta_commit(&signed).await?;
+                    } else {
+                        repo.import_commit(&signed).await?;
+                    }
                 }
                 continue;
             }
@@ -212,9 +252,24 @@ pub(super) async fn upload(
             .ok_or_else(|| anyhow!("dependency disappeared before upload"))?;
         dependencies.push((address, dependency));
     }
+    let is_zk_delta = signed.commit.zk_delta.is_some();
+    let is_sealed = signed.commit.sealed.is_some();
     let mut graph = Graph::new(repo, None);
     for (name, file) in &signed.commit.files {
-        let selected = graph.state(file.document, &file.state).await?;
+        let selected = if is_zk_delta {
+            graph.zk_delta_object(file.document, &file.state).await?
+        } else if is_sealed {
+            graph.sealed_state(file.document, &file.state).await?
+        } else {
+            graph.state(file.document, &file.state).await?
+        };
+        for addr in &selected {
+            ensure!(
+                !repo.is_local_only_object(file.document, addr).await?,
+                "refusing to upload local-only original file object ({})",
+                addr.as_str()
+            );
+        }
         let mut missing = BTreeSet::new();
         for page in selected.chunks(256) {
             #[derive(Deserialize)]
@@ -321,12 +376,23 @@ pub(super) async fn upload(
         let mut batch = Vec::new();
         let mut bytes = 0;
         for address in missing {
+            ensure!(
+                !repo.is_local_only_object(file.document, &address).await?,
+                "refusing to upload local-only original file object ({})",
+                address.as_str()
+            );
             let object = repo
                 .object(&ObjectKey {
                     document: file.document,
                     address,
                 })
                 .await?;
+            if is_zk_delta {
+                ensure!(
+                    object.bytes.starts_with(engine_core::e2ee::seal::MAGIC),
+                    "only encrypted change objects may be uploaded in local-originals-only mode"
+                );
+            }
             if batch.len() == 64 || bytes + object.bytes.len() > 1024 * 1024 {
                 client
                     .post(

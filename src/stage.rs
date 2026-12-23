@@ -1255,7 +1255,7 @@ pub async fn read_file_to_state(
     Ok((state, kind.to_owned(), count, meta.len()))
 }
 
-async fn resolve_existing_repo(
+pub(crate) async fn resolve_existing_repo(
     repo_opt: Option<PathBuf>,
     project_opt: Option<Uuid>,
 ) -> anyhow::Result<(PathBuf, Uuid, PathBuf)> {
@@ -1433,16 +1433,7 @@ pub(crate) async fn run_edited_diff(
     let (repo_path, project, cwd) = resolve_existing_repo(repo_opt, project_opt).await?;
     let repo = LocalRepository::open_read_only(&repo_path, project).await?;
     let branch = branch_for(&cwd)?;
-    let (_, mut files) = head_files_for_branch(&repo, &branch).await?;
-    for (path, entry) in load_stage(&repo_path)?.entries {
-        files.insert(
-            path,
-            FileEntry {
-                document: entry.document,
-                state: entry.state,
-            },
-        );
-    }
+    let files = saved_files(&repo, &repo_path, &branch).await?;
     if let Some(path) = &only {
         anyhow::ensure!(
             files.contains_key(path),
@@ -1494,30 +1485,89 @@ async fn stage_paths_into(
     paths: Vec<PathBuf>,
     index: &mut StageIndex,
 ) -> anyhow::Result<Vec<(String, StagedFile)>> {
+    let cfg = crate::config::Config::load_for(cwd)?;
     let branch = branch_for(cwd)?;
     let repo = LocalRepository::open(repo_path, project).await?;
     let (_head_addr, head_files) = head_files_for_branch(&repo, &branch).await?;
+    let local_pins = repo.list_local_bases().await?;
+    let local_only_mode = cfg.local_originals_only.unwrap_or(false);
     let mut added = Vec::new();
 
     for p in paths {
         let key = normalize_repo_path(&p, cwd)?;
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            cwd.join(&p)
+        };
         let (state, kind, blocks, size_bytes) = read_file_to_state(&p).await?;
+        let matched_pin = local_pins.iter().find(|pin| {
+            Path::new(&pin.local_path) == abs
+                || pin.local_path == key
+                || pin.local_path == p.to_string_lossy()
+        });
         // Edits are recorded against what is already saved, so untouched paragraphs stay the same.
+        // For a file kept on this computer, that is the private copy rather than the sealed change.
         let saved = index
             .entries
             .get(&key)
             .map(|e| (e.document, e.state.clone()))
-            .or_else(|| head_files.get(&key).map(|f| (f.document, f.state.clone())));
-        let document = saved
-            .as_ref()
-            .map_or_else(|| DocumentId(Uuid::new_v4()), |(document, _)| *document);
+            .filter(|(document, _)| matched_pin.is_none_or(|pin| pin.document == *document))
+            .or_else(|| match matched_pin {
+                Some(pin) => pin.base_object.clone().map(|base| (pin.document, base)),
+                None => head_files.get(&key).map(|f| (f.document, f.state.clone())),
+            });
+        let document = matched_pin
+            .map(|pin| pin.document)
+            .or_else(|| saved.as_ref().map(|(document, _)| *document))
+            .unwrap_or_else(|| DocumentId(Uuid::new_v4()));
         let state = match &saved {
             Some((document, address)) if kind != "state-json" => {
                 crate::content::carry_over(&repo.read_state(*document, address).await?, state)
             }
             _ => state,
         };
-        let (addr, _stats) = repo.write_state(document, &state).await?;
+        let addr = if matched_pin.is_some() || local_only_mode {
+            let (local_root, all_addrs) =
+                crate::privacy::write_local_only_state(&repo, document, &state).await?;
+            // Keep all plaintext DYNOTYP objects marked `local_only` so they never leak into
+            // remote transfer inventory; preserve any existing starting base pin for delta diff.
+            let (pin_path, base_root, base_obj) = match matched_pin {
+                Some(pin) => (
+                    pin.local_path.clone(),
+                    pin.base_manifest_root.clone(),
+                    pin.base_object.clone(),
+                ),
+                None => {
+                    let (root_key, _, _) =
+                        crate::privacy::load_or_init_privacy_key(repo_path, project)?;
+                    let ledger_key =
+                        crate::privacy::ledger_key_for(&root_key, project, document.0)?;
+                    let root_hex = hex::encode(
+                        engine_core::e2ee::delta::manifest_root(ledger_key.as_bytes(), &state)
+                            .map_err(|e| anyhow!("{e}"))?,
+                    );
+                    (
+                        abs.to_string_lossy().into_owned(),
+                        root_hex,
+                        Some(local_root.clone()),
+                    )
+                }
+            };
+            repo.pin_local_base(
+                document,
+                &pin_path,
+                &base_root,
+                base_obj.as_ref(),
+                &all_addrs,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?;
+            local_root
+        } else {
+            let (a, _stats) = repo.write_state(document, &state).await?;
+            a
+        };
         let entry = StagedFile {
             document,
             state: addr.clone(),
@@ -1549,14 +1599,24 @@ pub(crate) fn project_folder(repo_path: &Path) -> PathBuf {
     }
 }
 
-/// Files on disk whose words differ from what is staged or saved.
-pub(crate) async fn edited_files(
+/// The last saved or added copy of every file, by path. A file kept on this computer is listed by
+/// its private copy, because its commit holds only a sealed change.
+async fn saved_files(
     repo: &LocalRepository,
     repo_path: &Path,
     branch: &str,
-) -> anyhow::Result<Vec<String>> {
-    let folder = project_folder(repo_path);
+) -> anyhow::Result<BTreeMap<String, FileEntry>> {
+    let folder = std::path::absolute(project_folder(repo_path))?;
     let (_, mut files) = head_files_for_branch(repo, branch).await?;
+    for pin in repo.list_local_bases().await? {
+        if let (Ok(path), Some(state)) = (
+            normalize_repo_path(Path::new(&pin.local_path), &folder),
+            pin.base_object,
+        ) {
+            let document = pin.document;
+            files.insert(path, FileEntry { document, state });
+        }
+    }
     for (path, entry) in load_stage(repo_path)?.entries {
         files.insert(
             path,
@@ -1566,6 +1626,17 @@ pub(crate) async fn edited_files(
             },
         );
     }
+    Ok(files)
+}
+
+/// Files on disk whose words differ from what is staged or saved.
+pub(crate) async fn edited_files(
+    repo: &LocalRepository,
+    repo_path: &Path,
+    branch: &str,
+) -> anyhow::Result<Vec<String>> {
+    let folder = project_folder(repo_path);
+    let files = saved_files(repo, repo_path, branch).await?;
     let mut edited = Vec::new();
     for (path, entry) in files {
         let file = folder.join(&path);
@@ -1639,33 +1710,57 @@ pub(crate) async fn commit_staged_quiet(
     let signer = crate::signing::load_signer(&key_path)?;
     let repo = LocalRepository::open(&repo_path, project).await?;
     let (parent_addr, mut files) = head_files_for_branch(&repo, &branch_name).await?;
-    for (path, entry) in &index.entries {
-        files.insert(
-            path.clone(),
-            FileEntry {
-                document: entry.document,
-                state: entry.state.clone(),
-            },
-        );
-    }
     let parents: Vec<Address> = parent_addr.iter().cloned().collect();
-    let commit = Commit {
-        sealed: None,
-        version: 1,
-        project,
-        parents,
-        files,
-        author_key: String::new(),
-        authored_at_ms: chrono::Utc::now().timestamp_millis(),
-        message: msg,
-        recovery: None,
-        project_resolutions: Vec::new(),
-        relocations: Vec::new(),
-        merge_policy: None,
-        same_file_resolutions: Vec::new(),
+    let mut use_zk_delta = cfg.local_originals_only.unwrap_or(false);
+    if !use_zk_delta {
+        for entry in index.entries.values() {
+            if repo.get_local_base(entry.document).await?.is_some() {
+                use_zk_delta = true;
+                break;
+            }
+        }
+    }
+    let commit_addr = if use_zk_delta {
+        crate::privacy::build_and_store_zk_delta_commit(
+            &repo,
+            &repo_path,
+            project,
+            parents,
+            &index.entries,
+            &msg,
+            cfg.allow_compression.unwrap_or(true),
+            &*signer,
+        )
+        .await?
+    } else {
+        for (path, entry) in &index.entries {
+            files.insert(
+                path.clone(),
+                FileEntry {
+                    document: entry.document,
+                    state: entry.state.clone(),
+                },
+            );
+        }
+        let commit = Commit {
+            sealed: None,
+            zk_delta: None,
+            version: 1,
+            project,
+            parents,
+            files,
+            author_key: String::new(),
+            authored_at_ms: chrono::Utc::now().timestamp_millis(),
+            message: msg,
+            recovery: None,
+            project_resolutions: Vec::new(),
+            relocations: Vec::new(),
+            merge_policy: None,
+            same_file_resolutions: Vec::new(),
+        };
+        let signed = SignedCommit::sign(commit, &*signer)?;
+        repo.import_commit(&signed).await?
     };
-    let signed = SignedCommit::sign(commit, &*signer)?;
-    let commit_addr = repo.import_commit(&signed).await?;
     let current = repo.head(&branch_name).await?;
     match current {
         Some(prev) => {
@@ -1730,33 +1825,57 @@ pub async fn run_message_commit(
 
     let repo = LocalRepository::open(&repo_path, project).await?;
     let (parent_addr, mut files) = head_files_for_branch(&repo, &branch_name).await?;
-    for (path, entry) in &index.entries {
-        files.insert(
-            path.clone(),
-            FileEntry {
-                document: entry.document,
-                state: entry.state.clone(),
-            },
-        );
-    }
     let parents: Vec<Address> = parent_addr.iter().cloned().collect();
-    let commit = Commit {
-        sealed: None,
-        version: 1,
-        project,
-        parents,
-        files,
-        author_key: String::new(),
-        authored_at_ms: chrono::Utc::now().timestamp_millis(),
-        message: msg.clone(),
-        recovery: None,
-        project_resolutions: Vec::new(),
-        relocations: Vec::new(),
-        merge_policy: None,
-        same_file_resolutions: Vec::new(),
+    let mut use_zk_delta = cfg.local_originals_only.unwrap_or(false);
+    if !use_zk_delta {
+        for entry in index.entries.values() {
+            if repo.get_local_base(entry.document).await?.is_some() {
+                use_zk_delta = true;
+                break;
+            }
+        }
+    }
+    let commit_addr = if use_zk_delta {
+        crate::privacy::build_and_store_zk_delta_commit(
+            &repo,
+            &repo_path,
+            project,
+            parents,
+            &index.entries,
+            &msg,
+            cfg.allow_compression.unwrap_or(true),
+            &*signer,
+        )
+        .await?
+    } else {
+        for (path, entry) in &index.entries {
+            files.insert(
+                path.clone(),
+                FileEntry {
+                    document: entry.document,
+                    state: entry.state.clone(),
+                },
+            );
+        }
+        let commit = Commit {
+            sealed: None,
+            zk_delta: None,
+            version: 1,
+            project,
+            parents,
+            files,
+            author_key: String::new(),
+            authored_at_ms: chrono::Utc::now().timestamp_millis(),
+            message: msg.clone(),
+            recovery: None,
+            project_resolutions: Vec::new(),
+            relocations: Vec::new(),
+            merge_policy: None,
+            same_file_resolutions: Vec::new(),
+        };
+        let signed = SignedCommit::sign(commit, &*signer)?;
+        repo.import_commit(&signed).await?
     };
-    let signed = SignedCommit::sign(commit, &*signer)?;
-    let commit_addr = repo.import_commit(&signed).await?;
     let mut head_json = None;
     if update_branch {
         let current = repo.head(&branch_name).await?;
@@ -2093,6 +2212,73 @@ mod tests {
     }
 
     /// Adding an edited file again records only the edit, and written files read back unchanged.
+    #[tokio::test]
+    async fn a_file_kept_on_this_computer_keeps_untouched_blocks_and_shows_as_edited() {
+        let dir = std::env::temp_dir().join(format!("dynodoc-private-stage-{}", Uuid::new_v4()));
+        let repo_path = dir.join(".dynodoc").join("repo.sqlite");
+        std::fs::create_dir_all(repo_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            dir.join(".dynodoc").join("config.toml"),
+            "local_originals_only = \"true\"\n",
+        )
+        .unwrap();
+        let project = Uuid::new_v4();
+        LocalRepository::open(&repo_path, project)
+            .await
+            .unwrap()
+            .close()
+            .await;
+        let key_path = dir.join("test.key");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        crate::private_file::write_new(&key_path, pkcs8.as_ref()).unwrap();
+        let md = dir.join("notes.md");
+        std::fs::write(&md, "First paragraph.\n\nSecond paragraph.\n").unwrap();
+
+        let mut index = StageIndex::default();
+        let add = stage_paths_into(&repo_path, project, &dir, vec![md.clone()], &mut index);
+        let first = add.await.unwrap().remove(0).1;
+        let signer = crate::signing::load_signer(&key_path).unwrap();
+        let repo = LocalRepository::open(&repo_path, project).await.unwrap();
+        crate::privacy::build_and_store_zk_delta_commit(
+            &repo,
+            &repo_path,
+            project,
+            vec![],
+            &index.entries,
+            "First",
+            true,
+            &*signer,
+        )
+        .await
+        .unwrap();
+        save_stage(&repo_path, &StageIndex::default()).unwrap();
+        assert!(edited_files(&repo, &repo_path, "main")
+            .await
+            .unwrap()
+            .is_empty());
+
+        std::fs::write(&md, "First paragraph.\n\nSecond paragraph, edited.\n").unwrap();
+        assert_eq!(
+            edited_files(&repo, &repo_path, "main").await.unwrap(),
+            ["notes.md"]
+        );
+        let mut index = StageIndex::default();
+        let add = stage_paths_into(&repo_path, project, &dir, vec![md], &mut index);
+        let second = add.await.unwrap().remove(0).1;
+        assert_eq!(second.document, first.document);
+        let before = repo.read_state(first.document, &first.state).await.unwrap();
+        let after = repo
+            .read_state(second.document, &second.state)
+            .await
+            .unwrap();
+        assert_eq!(
+            before.nodes.keys().collect::<Vec<_>>(),
+            after.nodes.keys().collect::<Vec<_>>()
+        );
+        repo.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn adding_a_file_again_keeps_untouched_blocks() {
         let dir = std::env::temp_dir().join(format!("dynodoc-again-{}", Uuid::new_v4()));

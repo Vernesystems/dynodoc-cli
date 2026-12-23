@@ -36,7 +36,7 @@ pub enum ConfigAction {
 
 /// `agent_key`: the AI-agent key `dynodoc mcp` signs with (`dynodoc login --agent` sets it);
 /// `key` stays the person's own key for history commands.
-const VALID_KEYS: [&str; 7] = [
+const VALID_KEYS: [&str; 9] = [
     "repo",
     "project",
     "remote",
@@ -44,6 +44,8 @@ const VALID_KEYS: [&str; 7] = [
     "branch",
     "key",
     "agent_key",
+    "local_originals_only",
+    "allow_compression",
 ];
 
 pub fn run(action: ConfigAction, json_output: bool) -> anyhow::Result<()> {
@@ -62,6 +64,8 @@ pub fn run(action: ConfigAction, json_output: bool) -> anyhow::Result<()> {
                     "branch": cfg.branch,
                     "key": cfg.key,
                     "agent_key": cfg.agent_key,
+                    "local_originals_only": cfg.local_originals_only,
+                    "allow_compression": cfg.allow_compression,
                     "local_config": local_path,
                     "global_config": global_path,
                 });
@@ -160,6 +164,8 @@ pub struct Config {
     pub branch: Option<String>,
     pub key: Option<PathBuf>,
     pub agent_key: Option<PathBuf>,
+    pub local_originals_only: Option<bool>,
+    pub allow_compression: Option<bool>,
 }
 
 impl Config {
@@ -234,6 +240,24 @@ impl Config {
                 "branch" => self.branch = Some(val),
                 "key" => self.key = Some(resolve_path(&val)),
                 "agent_key" => self.agent_key = Some(resolve_path(&val)),
+                "local_originals_only" => {
+                    self.local_originals_only = Some(parse_bool_str(&val).with_context(|| {
+                        format!(
+                            "{}:{}: expected \"true\" or \"false\" for `local_originals_only`",
+                            path.display(),
+                            idx + 1
+                        )
+                    })?);
+                }
+                "allow_compression" => {
+                    self.allow_compression = Some(parse_bool_str(&val).with_context(|| {
+                        format!(
+                            "{}:{}: expected \"true\" or \"false\" for `allow_compression`",
+                            path.display(),
+                            idx + 1
+                        )
+                    })?);
+                }
                 other => anyhow::bail!(
                     "{}:{}: unknown config key `{other}` (expected one of: {})",
                     path.display(),
@@ -273,6 +297,9 @@ pub fn set_key_for(
     );
     if key == "project" {
         Uuid::parse_str(value).context("`project` must be a valid UUID")?;
+    }
+    if matches!(key, "local_originals_only" | "allow_compression") {
+        parse_bool_str(value).with_context(|| format!("`{key}` must be \"true\" or \"false\""))?;
     }
     let path = target_config_path(start_dir, global)?;
     let mut entries = read_raw_entries(&path)?;
@@ -400,6 +427,14 @@ pub fn find_local_config(start: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn parse_bool_str(raw: &str) -> anyhow::Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(anyhow!("expected true or false")),
+    }
 }
 
 fn strip_comment(line: &str) -> &str {
