@@ -472,16 +472,12 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             }
             let out = match out {
                 Some(path) => path,
-                None => {
-                    let path = crate::config::default_device_key_path()?;
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        std::fs::create_dir_all(parent).with_context(|| {
-                            format!("creating key directory {}", parent.display())
-                        })?;
-                    }
-                    path
-                }
+                None => crate::config::default_device_key_path()?,
             };
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating key directory {}", parent.display()))?;
+            }
             let provider = if os_keystore {
                 Some(Provider::native()?)
             } else {

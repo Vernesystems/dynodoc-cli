@@ -22,6 +22,7 @@ use uuid::Uuid;
 mod agent;
 mod api;
 mod config;
+mod content;
 mod device;
 mod doctor;
 mod e2ee;
@@ -166,12 +167,12 @@ enum Command {
         /// Commit address or branch name.
         commit: String,
     },
-    /// Compare two historical file revisions across commits or offline archives.
+    /// Show what you changed in your files, or compare two saved versions (or an offline archive).
     Diff {
-        /// First commit address or branch name.
-        from: String,
-        /// Second commit address or branch name.
-        to: String,
+        /// First commit address or branch name; without one, your edited files are compared with what is saved.
+        from: Option<String>,
+        /// Second commit address or branch name (defaults to the current branch).
+        to: Option<String>,
         /// Common document path in both commits.
         #[arg(long)]
         path: Option<String>,
@@ -637,7 +638,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Agent { action } => agent::run(action, json_output),
         Command::Init => {
-            repository::run_repo_with_options(
+            repository::run_everyday(
                 global_repo,
                 global_project,
                 repository::Action::Init,
@@ -689,7 +690,7 @@ async fn run() -> anyhow::Result<()> {
             .await
         }
         Command::Show { commit } => {
-            repository::run_repo_with_options(
+            repository::run_everyday(
                 global_repo,
                 global_project,
                 repository::Action::Show { commit },
@@ -705,6 +706,18 @@ async fn run() -> anyhow::Result<()> {
             to_path,
             archive,
         } => {
+            let Some(from) = from else {
+                anyhow::ensure!(
+                    from_path.is_none() && to_path.is_none() && archive.is_none(),
+                    "give the two versions to compare, such as `dynodoc diff <from> <to>`"
+                );
+                return stage::run_edited_diff(global_repo, global_project, path, json_output)
+                    .await;
+            };
+            let to = match to {
+                Some(to) => to,
+                None => stage::current_branch()?,
+            };
             repository::run_repo_with_options(
                 global_repo,
                 global_project,
@@ -768,8 +781,7 @@ async fn run() -> anyhow::Result<()> {
                 Some(b) => repository::Action::Head { branch: Some(b) },
                 None => repository::Action::Branches,
             };
-            repository::run_repo_with_options(global_repo, global_project, action, json_output)
-                .await
+            repository::run_everyday(global_repo, global_project, action, json_output).await
         }
         Command::Merge {
             left,
@@ -787,7 +799,7 @@ async fn run() -> anyhow::Result<()> {
             branch,
             write_template,
         } => {
-            repository::run_repo_with_options(
+            repository::run_everyday(
                 global_repo,
                 global_project,
                 repository::Action::Merge {

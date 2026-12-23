@@ -2000,7 +2000,10 @@ async fn compute_commit_diff(
                             "  No block changes between {from_short} and {to_short}."
                         )]
                     } else {
-                        report.unified_diff.lines().map(str::to_owned).collect()
+                        crate::content::readable_diff(&report.unified_diff)
+                            .lines()
+                            .map(str::to_owned)
+                            .collect()
                     };
                     views.push(FileDiffView {
                         path: path.clone(),

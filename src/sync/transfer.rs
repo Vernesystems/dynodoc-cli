@@ -255,7 +255,7 @@ pub(super) async fn upload(
     let is_zk_delta = signed.commit.zk_delta.is_some();
     let is_sealed = signed.commit.sealed.is_some();
     let mut graph = Graph::new(repo, None);
-    for file in signed.commit.files.values() {
+    for (name, file) in &signed.commit.files {
         let selected = if is_zk_delta {
             graph.zk_delta_object(file.document, &file.state).await?
         } else if is_sealed {
@@ -282,7 +282,16 @@ pub(super) async fn upload(
                         "staging/objects/missing",
                         json!({"document":file.document,"addresses":page}),
                     )
-                    .await?,
+                    .await
+                    .map_err(|error| {
+                        if error.to_string().contains("remote HTTP 404 ") {
+                            error.context(format!(
+                                "\"{name}\" is not in the project on the website yet. This tool can only send changes to documents that are already there. Add the file to the project on the website, then get the project again with `dynodoc clone`"
+                            ))
+                        } else {
+                            error
+                        }
+                    })?,
             )?;
             ensure!(
                 result.missing.len() <= page.len()

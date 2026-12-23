@@ -1014,7 +1014,44 @@ fn resolve_authored_at_ms(authored_at_ms: Option<i64>) -> i64 {
     authored_at_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
 }
 
-/// Resolve either a 64-hex commit address or a local branch name to a commit address.
+/// The one version reachable from a local branch whose address starts with `prefix`, as printed by
+/// `log` and `commit`. `None` when it is not a short address or nothing matches.
+async fn commit_starting_with(
+    repo: &LocalRepository,
+    prefix: &str,
+) -> anyhow::Result<Option<Address>> {
+    let prefix = prefix.to_ascii_lowercase();
+    if !(6..64).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let mut queue: Vec<Address> = repo
+        .branches()
+        .await?
+        .into_iter()
+        .map(|(_, head)| head.commit)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Option<Address> = None;
+    while let Some(address) = queue.pop() {
+        if !seen.insert(address.as_str().to_owned()) {
+            continue;
+        }
+        if address.as_str().starts_with(&prefix) {
+            anyhow::ensure!(
+                found.is_none(),
+                "more than one version starts with {prefix}; type a few more characters"
+            );
+            found = Some(address.clone());
+        }
+        // History can end early (retention, partial copies); search what is here.
+        if let Ok(signed) = repo.commit(&address).await {
+            queue.extend(signed.commit.parents);
+        }
+    }
+    Ok(found)
+}
+
+/// Resolve either a 64-hex commit address, a short address or a local branch name to a commit address.
 pub(crate) async fn resolve_commit_ref(
     repo: &LocalRepository,
     spec: &str,
@@ -1022,7 +1059,13 @@ pub(crate) async fn resolve_commit_ref(
     if let Ok(addr) = Address::try_from(spec.to_string()) {
         return Ok(addr);
     }
-    match repo.head(spec).await {
+    let head = repo.head(spec).await;
+    if !matches!(head, Ok(Some(_))) {
+        if let Some(commit) = commit_starting_with(repo, spec).await? {
+            return Ok(commit);
+        }
+    }
+    match head {
         Ok(Some(head)) => Ok(head.commit),
         Ok(None) => anyhow::bail!("unknown branch or commit reference: {spec}"),
         Err(_) => anyhow::bail!("unknown branch or invalid commit address: {spec}"),
@@ -1120,6 +1163,7 @@ pub async fn run_status(
     let mut project = project_opt.or(cfg.project);
     let mut head: Option<serde_json::Value> = None;
     let mut branch_count: usize = 0;
+    let mut edited_files: Vec<String> = Vec::new();
 
     if let Some(ref path) = discovered {
         if path.is_file() {
@@ -1134,6 +1178,7 @@ pub async fn run_status(
             if let Some(h) = repo.head(&branch).await? {
                 head = Some(serde_json::to_value(h)?);
             }
+            edited_files = crate::stage::edited_files(&repo, path, &branch).await?;
             repo.close().await;
         }
     }
@@ -1176,6 +1221,7 @@ pub async fn run_status(
                 "head": head,
                 "branches": branch_count,
                 "staged": staged_files,
+                "edited": edited_files,
                 "remote": cfg.remote,
                 "key": key,
                 "agent_key": cfg.agent_key,
@@ -1241,6 +1287,16 @@ pub async fn run_status(
                 )),
             ));
         }
+        if !edited_files.is_empty() {
+            rows.push((
+                "edited",
+                ui.yellow(&format!(
+                    "{} ({})",
+                    edited_files.len(),
+                    edited_files.join(", ")
+                )),
+            ));
+        }
         rows.push(("remote", remote_display));
         rows.push(("key", key_display));
         if let Some(ref ak) = cfg.agent_key {
@@ -1255,6 +1311,16 @@ pub async fn run_status(
         if !discovered.as_deref().is_some_and(Path::is_file) {
             println!();
             println!("{}", ui.next_step("dynodoc init"));
+        } else if let Some(file) = edited_files.first() {
+            println!();
+            println!(
+                "{}",
+                ui.next_step(&if file.contains(' ') {
+                    format!("dynodoc add \"{file}\"")
+                } else {
+                    format!("dynodoc add {file}")
+                })
+            );
         } else if !staged_files.is_empty() {
             println!();
             println!(
@@ -1271,11 +1337,34 @@ pub async fn run_status(
 
 /// Resolve repo path and project UUID for `dynodoc repo`, supporting config, `.dynodoc/repo.sqlite`
 /// discovery, auto-reading `project` from `local_meta`, and auto-UUID generation on `init`.
+///
+/// `dynodoc repo` is what scripts call: its results stay JSON with or without `--json`.
 pub async fn run_repo_with_options(
     repo: Option<PathBuf>,
     project: Option<uuid::Uuid>,
     action: Action,
     json_output: bool,
+) -> anyhow::Result<()> {
+    run_resolved(repo, project, action, json_output, false).await
+}
+
+/// The same actions as everyday commands (`dynodoc init`, `branch`, `show`, `merge`), which answer
+/// in words unless `--json` is given.
+pub async fn run_everyday(
+    repo: Option<PathBuf>,
+    project: Option<uuid::Uuid>,
+    action: Action,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    run_resolved(repo, project, action, json_output, !json_output).await
+}
+
+async fn run_resolved(
+    repo: Option<PathBuf>,
+    project: Option<uuid::Uuid>,
+    action: Action,
+    json_output: bool,
+    words: bool,
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("reading current working directory")?;
     let cfg = crate::config::Config::load_for(&cwd)?;
@@ -1293,7 +1382,7 @@ pub async fn run_repo_with_options(
             None if path.is_file() => LocalRepository::inspect_project(&path).await?,
             None => uuid::Uuid::new_v4(),
         };
-        return run_with_json(path, project, action, json_output).await;
+        return run_with_json(path, project, action, json_output, words).await;
     }
 
     let discovered = match repo {
@@ -1306,7 +1395,7 @@ pub async fn run_repo_with_options(
             let project = project.ok_or_else(|| {
                 anyhow::anyhow!("--project (or DYNODOC_PROJECT) is required when no repository is present")
             })?;
-            return run_with_json(PathBuf::from(":memory:"), project, action, json_output).await;
+            return run_with_json(PathBuf::from(":memory:"), project, action, json_output, words).await;
         }
         None => anyhow::bail!(
             "no repository found in current or parent directories (run 'dynodoc repo init' or pass --repo)"
@@ -1323,22 +1412,156 @@ pub async fn run_repo_with_options(
             path.display()
         ),
     };
-    run_with_json(path, project, action, json_output).await
+    run_with_json(path, project, action, json_output, words).await
 }
 
 #[cfg(test)]
 pub async fn run(path: PathBuf, project: uuid::Uuid, action: Action) -> anyhow::Result<()> {
-    run_with_json(path, project, action, true).await
+    run_with_json(path, project, action, true, false).await
 }
 
-pub async fn run_with_json(
+/// The document to compare when none was named: the only one that differs between two versions.
+async fn only_changed_file(
+    path: &Path,
+    project: uuid::Uuid,
+    a: &str,
+    b: &str,
+) -> anyhow::Result<String> {
+    let repo = LocalRepository::open_read_only(path, project).await?;
+    let mut files = Vec::new();
+    for spec in [a, b] {
+        let address = resolve_commit_ref(&repo, spec).await?;
+        files.push(repo.commit(&address).await?.commit.files);
+    }
+    repo.close().await;
+    let changed: Vec<String> = files[0]
+        .iter()
+        .filter(|(name, entry)| files[1].get(*name).is_some_and(|other| other != *entry))
+        .map(|(name, _)| name.clone())
+        .collect();
+    match changed.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => anyhow::bail!("no document has different content in these two versions"),
+        many => anyhow::bail!(
+            "several documents changed; add --path with one of: {}",
+            many.join(", ")
+        ),
+    }
+}
+
+/// The everyday commands whose results are shown in words unless `--json` was asked for.
+#[derive(Clone, Copy)]
+enum Everyday {
+    Init,
+    Branches,
+    Head,
+    Show,
+    Merge,
+}
+
+impl Everyday {
+    fn of(action: &Action) -> Option<Self> {
+        Some(match action {
+            Action::Init => Self::Init,
+            Action::Branches => Self::Branches,
+            Action::Head { .. } => Self::Head,
+            Action::Show { .. } => Self::Show,
+            Action::Merge { explain: false, .. } => Self::Merge,
+            _ => return None,
+        })
+    }
+
+    fn text(self, output: &serde_json::Value, path: &Path, project: uuid::Uuid) -> String {
+        let ui = crate::ui::Ui::stdout();
+        let short = |v: &serde_json::Value| -> String {
+            v.as_str().unwrap_or("").chars().take(12).collect()
+        };
+        let text = match self {
+            Self::Init => format!(
+                "{}\n{}\n  {}",
+                ui.ok("This folder is ready for Dynodoc."),
+                ui.kv_panel(
+                    None,
+                    &[
+                        ("project", project.to_string()),
+                        ("saved in", path.display().to_string()),
+                    ]
+                ),
+                ui.next_step("dynodoc add <file>")
+            ),
+            Self::Branches => {
+                let rows: Vec<Vec<String>> = output["branches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|b| {
+                        vec![
+                            b["branch"].as_str().unwrap_or("").to_owned(),
+                            short(&b["commit"]),
+                        ]
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    ui.info("Nothing saved yet. Add a file with `dynodoc add <file>`.")
+                } else {
+                    ui.table(&["Branch", "Latest version"], &rows)
+                }
+            }
+            Self::Head if output.is_null() => ui.info("Nothing is saved on this branch yet."),
+            Self::Head => ui.info(&format!("Latest version: {}", short(&output["commit"]))),
+            Self::Show => {
+                let commit = &output["commit"];
+                let files: Vec<&str> = commit["files"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                let when = commit["authored_at_ms"]
+                    .as_i64()
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%d %b %Y, %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                ui.kv_panel(
+                    Some(commit["message"].as_str().unwrap_or("")),
+                    &[
+                        ("version", short(&output["address"])),
+                        ("saved", when),
+                        ("documents", files.join(", ")),
+                    ],
+                )
+            }
+            Self::Merge => {
+                let mut text = ui.ok(&format!("Merged into version {}", short(&output["commit"])));
+                if output["branch"].is_string() {
+                    text.push_str(&format!("\n  {}", ui.next_step("dynodoc sync")));
+                } else {
+                    text.push_str(
+                        "\n  No branch uses it yet. Add --update-branch to make it the latest version.",
+                    );
+                }
+                text
+            }
+        };
+        format!("{text}\n")
+    }
+}
+
+async fn run_with_json(
     path: PathBuf,
     project: uuid::Uuid,
     action: Action,
     json_output: bool,
+    words: bool,
 ) -> anyhow::Result<()> {
     let address = |s: String| Address::try_from(s);
     let mut text = None;
+    let everyday = Everyday::of(&action).filter(|_| words);
+    let shown_path = path.clone();
     let mut vacuum_failure = None;
 
     let (output, repo) = match action {
@@ -1504,9 +1727,15 @@ pub async fn run_with_json(
             path: common_path,
             archive,
         } => {
-            let resolved_path_a = path_a.or_else(|| common_path.clone()).ok_or_else(|| {
-                anyhow::anyhow!("missing path for commit-a (provide --path-a or --path)")
-            })?;
+            let common_path = match common_path {
+                None if path_a.is_none() && archive.is_none() && path.is_file() => {
+                    Some(only_changed_file(&path, project, &commit_a, &commit_b).await?)
+                }
+                given => given,
+            };
+            let resolved_path_a = path_a
+                .or_else(|| common_path.clone())
+                .ok_or_else(|| anyhow::anyhow!("which document? Add --path <document name>"))?;
             let resolved_path_b = path_b
                 .or_else(|| common_path.clone())
                 .unwrap_or_else(|| resolved_path_a.clone());
@@ -1670,7 +1899,7 @@ pub async fn run_with_json(
                         ))
                     )
                 } else {
-                    ui.colorize_diff(&report.unified_diff)
+                    ui.colorize_diff(&crate::content::readable_diff(&report.unified_diff))
                 });
             }
             (out, None)
@@ -2654,6 +2883,7 @@ pub async fn run_with_json(
     if let Some(r) = repo {
         r.close().await;
     }
+    let text = text.or_else(|| everyday.map(|e| e.text(&output, &shown_path, project)));
     match text {
         Some(text) => print!("{text}"),
         None => println!(
@@ -3194,6 +3424,7 @@ mod tests {
                 project,
                 Action::Gc(GcAction::Plan { top: 3, list: 2 }),
                 json_out,
+                false,
             )
             .await
             .unwrap();

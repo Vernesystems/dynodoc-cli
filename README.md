@@ -132,11 +132,12 @@ A plain-text Claude Code plugin also ships in [`integrations/claude-code/dynodoc
 | --- | --- |
 | `dynodoc` / `dynodoc tui` | Launch the built-in full-screen interactive Terminal UI |
 | `dynodoc init` | Initialize or verify the local repository (`.dynodoc/repo.sqlite`) |
-| `dynodoc clone <url> <uuid>` | Connect a local folder to a remote project |
+| `dynodoc clone <url> <uuid>` | Connect a local folder to a remote project and write its documents into it (a file that is already there is never replaced) |
 | `dynodoc add <files...>` | Stage documents (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.rtf`, `.html`, `.csv`, `.tsv`, `.md`, `.txt`, `.json`) |
 | `dynodoc commit -m "..."` | Sign and store a commit, advancing the current branch |
-| `dynodoc status` | Show repository, branch/head, staged files, remote, and keys |
+| `dynodoc status` | Show repository, branch/head, files edited since they were added, staged files, remote, and keys |
 | `dynodoc log` / `show` | Inspect first-parent signed commit history and commit contents |
+| `dynodoc diff` | Show what you changed in your files since they were added or committed |
 | `dynodoc diff <from> <to>` | Compare semantic document revisions (or against an offline `.dynoarc` archive) |
 | `dynodoc branch` / `merge` | List branches or sign a two-parent merge |
 
@@ -161,7 +162,7 @@ A plain-text Claude Code plugin also ships in [`integrations/claude-code/dynodoc
 | `dynodoc verify` | Offline verification (`archive`, `state-export`, `attestation`, `anchor`, `bundle`) |
 | `dynodoc receipt` / `export-token` | Client trust journal, signed ref-receipts, and export node identity tokens |
 
-**Configuration precedence:** CLI flag > `DYNODOC_*` env var (`DYNODOC_REPO`, `DYNODOC_PROJECT`, `DYNODOC_REMOTE`, `DYNODOC_JOURNAL`, `DYNODOC_BRANCH`, `DYNODOC_KEY`, `DYNODOC_KEY_PASSPHRASE_FILE`, `DYNODOC_THEME`) > `.dynodoc/config.toml` > `~/.config/dynodoc/config.toml` > built-in defaults. Pass `--json` globally for pure machine-readable JSON.
+**Configuration precedence:** CLI flag > `DYNODOC_*` env var (`DYNODOC_REPO`, `DYNODOC_PROJECT`, `DYNODOC_REMOTE`, `DYNODOC_JOURNAL`, `DYNODOC_BRANCH`, `DYNODOC_KEY`, `DYNODOC_KEY_PASSPHRASE_FILE`, `DYNODOC_THEME`) > `.dynodoc/config.toml` > `~/.config/dynodoc/config.toml` > built-in defaults. Everyday commands (`init`, `branch`, `show`, `merge`, `diff`, `sync`) answer in words; pass `--json` for machine-readable JSON in scripts. `dynodoc repo ...` always prints JSON.
 
 ---
 
